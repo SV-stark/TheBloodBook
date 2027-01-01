@@ -245,6 +245,7 @@
         <option value="progress">Progress</option>
       </select>
     </div>
+    <div id="tagFilterRow" class="tag-row hidden"></div>
     <div id="statsStrip" class="stats-strip">
       <div class="stat-card"><div id="statHours" class="stat-val">0.0h</div><div class="stat-lbl">Listened</div></div>
       <div class="stat-card"><div id="statStreak" class="stat-val">0d</div><div class="stat-lbl">Streak</div></div>
@@ -302,6 +303,12 @@
           <button id="gdDisconnectBtn" class="btn btn-sm btn-ghost hidden" type="button">Disconnect</button>
         </div>
       </div>
+      <hr style="border:0;border-top:1px solid var(--border);margin:2px 0;">
+      <label class="fx-toggle" style="font-size:0.8rem;">
+        <span>Auto-sync on pause<small>Pushes JSON state when pausing playback</small></span>
+        <input id="autoSyncToggle" type="checkbox">
+      </label>
+      <div id="syncPreviewText" style="font-size:0.76rem;color:var(--text-muted);"></div>
     </div>
   </div>
 
@@ -330,12 +337,26 @@
         <button id="closeReaderBtn" class="btn btn-sm" type="button">← Player</button>
         <select id="readerChapterSelect" class="select hidden" style="width:auto;max-width:210px;padding:5px 8px;font-size:0.8rem;"></select>
       </div>
-      <div style="display:flex;align-items:center;gap:6px;">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <button id="readerSearchToggle" class="btn btn-sm btn-ghost" type="button" title="Search in book">🔍</button>
+        <select id="readerThemeSelect" class="select" style="width:auto;padding:4px 6px;font-size:0.78rem;" title="Reader theme">
+          <option value="dark">Dark</option>
+          <option value="amoled">AMOLED</option>
+          <option value="sepia">Sepia</option>
+          <option value="paper">Paper</option>
+        </select>
+        <button id="readerWakeBtn" class="btn btn-sm btn-ghost" type="button" title="Keep screen awake">☀</button>
         <button id="readerFontDown" class="btn btn-sm" type="button" title="Smaller text">A−</button>
         <button id="readerFontUp" class="btn btn-sm" type="button" title="Larger text">A+</button>
         <button id="readerJumpNowBtn" class="btn btn-sm btn-ghost" type="button" title="Scroll to current narrator line">Sync</button>
       </div>
     </header>
+    <div id="readerSearchBar" class="reader-search-bar hidden">
+      <input id="readerSearchInput" class="input" type="search" placeholder="Search in book…" style="padding:5px 9px;font-size:0.84rem;flex:1;">
+      <span id="readerMatchCount" style="font-family:var(--mono);font-size:0.76rem;color:var(--text-dim);white-space:nowrap;">0 / 0</span>
+      <button id="readerPrevMatch" class="btn btn-sm" type="button">↑</button>
+      <button id="readerNextMatch" class="btn btn-sm" type="button">↓</button>
+    </div>
     <div id="readerScroll" class="reader-scroll">
       <article id="readerArticle" class="reader-article"></article>
     </div>
@@ -353,6 +374,46 @@
       </div>
     </footer>
   </section>
+
+  <!-- Edit Book Metadata & Cover Modal -->
+  <div id="editBookModal" class="modal-backdrop hidden" role="dialog" aria-label="Edit book metadata">
+    <form id="editBookForm" class="modal-card">
+      <div class="modal-head">
+        <h3>Edit Book</h3>
+        <button id="closeEditBookBtn" class="btn btn-sm btn-ghost" type="button">✕</button>
+      </div>
+      <label style="display:grid;gap:4px;font-size:0.82rem;">
+        <span>Title</span>
+        <input id="editTitle" class="input" type="text" required>
+      </label>
+      <label style="display:grid;gap:4px;font-size:0.82rem;">
+        <span>Author</span>
+        <input id="editAuthor" class="input" type="text">
+      </label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <label style="display:grid;gap:4px;font-size:0.82rem;">
+          <span>Series</span>
+          <input id="editSeries" class="input" type="text" placeholder="Optional">
+        </label>
+        <label style="display:grid;gap:4px;font-size:0.82rem;">
+          <span>Year</span>
+          <input id="editYear" class="input" type="text" placeholder="e.g. 2024">
+        </label>
+      </div>
+      <label style="display:grid;gap:4px;font-size:0.82rem;">
+        <span>Tags / Shelves (comma-separated)</span>
+        <input id="editTags" class="input" type="text" placeholder="Fiction, Sci-Fi, Re-listen">
+      </label>
+      <label style="display:grid;gap:4px;font-size:0.82rem;">
+        <span>Custom Cover Image</span>
+        <input id="editCoverInput" class="input" type="file" accept="image/*">
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button id="cancelEditBookBtn" class="btn btn-sm" type="button">Cancel</button>
+        <button class="btn btn-sm btn-primary" type="submit">Save Changes</button>
+      </div>
+    </form>
+  </div>
 
   <!-- Mobile Bottom Navigation (Android Phone PWA) -->
   <nav id="bottomNav" class="bottom-nav" aria-label="Primary">

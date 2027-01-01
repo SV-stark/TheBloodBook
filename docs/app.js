@@ -44,6 +44,19 @@ const ui = {
   gdConnectBtn: $('gdConnectBtn'),
   gdSyncNowBtn: $('gdSyncNowBtn'),
   gdDisconnectBtn: $('gdDisconnectBtn'),
+  autoSyncToggle: $('autoSyncToggle'),
+  syncPreviewText: $('syncPreviewText'),
+  tagFilterRow: $('tagFilterRow'),
+  editBookModal: $('editBookModal'),
+  editBookForm: $('editBookForm'),
+  closeEditBookBtn: $('closeEditBookBtn'),
+  cancelEditBookBtn: $('cancelEditBookBtn'),
+  editTitle: $('editTitle'),
+  editAuthor: $('editAuthor'),
+  editSeries: $('editSeries'),
+  editYear: $('editYear'),
+  editTags: $('editTags'),
+  editCoverInput: $('editCoverInput'),
   mapModal: $('mapModal'),
   closeMapBtn: $('closeMapBtn'),
   cancelMapBtn: $('cancelMapBtn'),
@@ -53,6 +66,14 @@ const ui = {
   readerOverlay: $('readerOverlay'),
   closeReaderBtn: $('closeReaderBtn'),
   readerChapterSelect: $('readerChapterSelect'),
+  readerSearchToggle: $('readerSearchToggle'),
+  readerSearchBar: $('readerSearchBar'),
+  readerSearchInput: $('readerSearchInput'),
+  readerMatchCount: $('readerMatchCount'),
+  readerPrevMatch: $('readerPrevMatch'),
+  readerNextMatch: $('readerNextMatch'),
+  readerThemeSelect: $('readerThemeSelect'),
+  readerWakeBtn: $('readerWakeBtn'),
   readerFontDown: $('readerFontDown'),
   readerFontUp: $('readerFontUp'),
   readerJumpNowBtn: $('readerJumpNowBtn'),
@@ -163,6 +184,13 @@ const state = {
   lyricsMode: false,
   activeCueIdx: -1,
   readerFontRem: Number(localStorage.getItem('bb_reader_font') || 1.06),
+  readerTheme: localStorage.getItem('bb_reader_theme') || 'dark',
+  autoSyncOnPause: localStorage.getItem('bb_auto_sync') === '1',
+  activeTag: '',
+  editingBookId: null,
+  wakeLock: null,
+  searchMatches: [],
+  searchMatchIdx: -1,
   smartRewind: localStorage.getItem('bb_smart_rewind') !== '0',
   voiceBoost: localStorage.getItem('bb_voice_boost') === '1',
   skipSilence: localStorage.getItem('bb_skip_silence') === '1',
@@ -664,12 +692,17 @@ async function finishDropboxPkceIfPresent() {
 
 // ---------------- Shared Sync Merge & Payload Helpers ----------------
 async function mergeRemoteState(remote) {
-  if (!remote) return;
+  if (!remote) return { newBookmarks: 0, updatedPositions: 0, updatedStats: 0 };
+  let newBookmarks = 0;
+  let updatedPositions = 0;
+  let updatedStats = 0;
+
   const bmMap = new Map(state.bookmarks.map((x) => [x.id, x]));
   for (const rbm of remote.bookmarks || []) {
     if (!bmMap.has(rbm.id)) {
       bmMap.set(rbm.id, rbm);
       await idbPut(STORE_BOOKMARKS, rbm);
+      newBookmarks++;
     }
   }
   state.bookmarks = Array.from(bmMap.values());
@@ -680,6 +713,7 @@ async function mergeRemoteState(remote) {
       local.positionSec = rb.positionSec;
       if (typeof rb.playbackRate === 'number') local.playbackRate = rb.playbackRate;
       await idbPut(STORE_BOOKS, local);
+      updatedPositions++;
     }
   }
 
@@ -689,9 +723,15 @@ async function mergeRemoteState(remote) {
     if (!cur || (rs.seconds || 0) > (cur.seconds || 0)) {
       stMap.set(rs.date, rs);
       await idbPut(STORE_STATS, rs);
+      updatedStats++;
     }
   }
   state.stats = Array.from(stMap.values());
+  const summary = { newBookmarks, updatedPositions, updatedStats };
+  if (ui.syncPreviewText) {
+    ui.syncPreviewText.textContent = `Last merge: +${newBookmarks} bookmarks, ${updatedPositions} positions updated, ${updatedStats} stat days merged.`;
+  }
+  return summary;
 }
 
 function buildSyncPayload() {
@@ -1486,18 +1526,25 @@ async function parseBookFromReader(reader, fileNameHint) {
     const moovBytes = await reader.read(moovOffset, moovOffset + moovSize - 1);
     const parsed = callWasmJson('bb_parse_moov', moovBytes, 131072);
     if (parsed) {
-      // Fallback: QuickTime `chap` text/sbtl track whose sample strings live in `mdat`
+      // Fallback: QuickTime `chap` text/sbtl track whose sample strings live in `mdat` (parallel concurrency 6)
       if ((!parsed.chapters || parsed.chapters.length === 0) && Array.isArray(parsed.chap_track) && parsed.chap_track.length > 0) {
         setToast(`Reading ${parsed.chap_track.length} QuickTime chapter titles…`);
-        const chapters = [];
-        for (let i = 0; i < parsed.chap_track.length; i++) {
-          const s = parsed.chap_track[i];
-          if (!s || s.length <= 0 || s.offset + s.length > reader.size) continue;
-          const raw = await reader.read(s.offset, s.offset + s.length - 1);
-          const title = callWasmText('bb_decode_qt_text', raw, Math.max(256, raw.byteLength * 2)) || `Chapter ${i + 1}`;
-          chapters.push({ title: title.trim() || `Chapter ${i + 1}`, start_ms: s.start_ms, end_ms: s.end_ms });
-        }
-        parsed.chapters = chapters;
+        const samples = parsed.chap_track;
+        const chapters = new Array(samples.length).fill(null);
+        let cursor = 0;
+        const workers = Math.min(6, samples.length);
+        await Promise.all(Array.from({ length: workers }, async () => {
+          while (true) {
+            const i = cursor++;
+            if (i >= samples.length) break;
+            const s = samples[i];
+            if (!s || s.length <= 0 || s.offset + s.length > reader.size) continue;
+            const raw = await reader.read(s.offset, s.offset + s.length - 1);
+            const title = callWasmText('bb_decode_qt_text', raw, Math.max(256, raw.byteLength * 2)) || `Chapter ${i + 1}`;
+            chapters[i] = { title: title.trim() || `Chapter ${i + 1}`, start_ms: s.start_ms, end_ms: s.end_ms };
+          }
+        }));
+        parsed.chapters = chapters.filter(Boolean);
       }
       let coverBlob = null;
       if (parsed.cover && parsed.cover.length > 0 && parsed.cover.offset + parsed.cover.length <= moovBytes.byteLength) {
@@ -2164,12 +2211,50 @@ function renderLibraryGrid() {
     if (filter === 'url' && b.source !== 'url') return false;
     if (filter === 'local' && b.source !== 'local') return false;
     if (filter === 'finished' && pct < 98) return false;
+    if (state.activeTag) {
+      const tagLower = state.activeTag.toLowerCase();
+      const bTags = (Array.isArray(b.tags) ? b.tags : []).map((t) => t.toLowerCase());
+      const inSeries = (b.series || '').toLowerCase() === tagLower;
+      if (!bTags.includes(tagLower) && !inSeries) return false;
+    }
     if (q) {
-      const hay = `${b.title || ''} ${b.author || ''}`.toLowerCase();
+      const hay = `${b.title || ''} ${b.author || ''} ${b.series || ''} ${(b.tags || []).join(' ')}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
+
+  // Render dynamic Collection / Tag shelves
+  if (ui.tagFilterRow) {
+    const tagSet = new Set();
+    for (const b of state.books) {
+      if (b.series) tagSet.add(b.series);
+      for (const t of b.tags || []) if (t) tagSet.add(t);
+    }
+    if (tagSet.size > 0) {
+      ui.tagFilterRow.classList.remove('hidden');
+      ui.tagFilterRow.innerHTML = '';
+      const allTag = document.createElement('button');
+      allTag.type = 'button';
+      allTag.className = `pill-btn${!state.activeTag ? ' active' : ''}`;
+      allTag.textContent = 'All Shelves';
+      allTag.addEventListener('click', () => { state.activeTag = ''; renderLibraryGrid(); });
+      ui.tagFilterRow.append(allTag);
+      for (const tag of Array.from(tagSet).sort((a, b) => a.localeCompare(b))) {
+        const tb = document.createElement('button');
+        tb.type = 'button';
+        tb.className = `pill-btn${state.activeTag === tag ? ' active' : ''}`;
+        tb.textContent = tag;
+        tb.addEventListener('click', () => {
+          state.activeTag = state.activeTag === tag ? '' : tag;
+          renderLibraryGrid();
+        });
+        ui.tagFilterRow.append(tb);
+      }
+    } else {
+      ui.tagFilterRow.classList.add('hidden');
+    }
+  }
 
   // Update listening stats strip
   const summary = computeStatsSummary();
@@ -2262,6 +2347,16 @@ function renderLibraryGrid() {
       await deleteBook(b.id);
     });
 
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'grid-edit';
+    editBtn.title = 'Edit metadata & cover';
+    editBtn.textContent = '✎';
+    editBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openEditBookModal(b.id);
+    });
+
     const title = document.createElement('div');
     title.className = 'grid-title';
     title.textContent = b.title;
@@ -2281,7 +2376,7 @@ function renderLibraryGrid() {
     const badgeClass = b.offlineReady ? 'badge ok' : b.source === 'url' ? 'badge accent' : 'badge';
     foot.innerHTML = `<span class="${badgeClass}">${badgeText}</span><span style="font-family:var(--mono);font-size:0.74rem;color:var(--text-dim);">${pct}%</span>`;
 
-    card.append(cover, delBtn, title, author, bar, foot);
+    card.append(cover, editBtn, delBtn, title, author, bar, foot);
     card.addEventListener('click', () => {
       selectBook(b.id);
       ui.libraryOverlay.classList.add('hidden');
@@ -2711,7 +2806,22 @@ function syncMiniRibbon(book, cur, dur) {
   }
 }
 
+function openEditBookModal(bookId) {
+  const b = state.books.find((x) => x.id === bookId);
+  if (!b) return;
+  state.editingBookId = bookId;
+  ui.editTitle.value = b.title || '';
+  ui.editAuthor.value = b.author || '';
+  ui.editSeries.value = b.series || '';
+  ui.editYear.value = b.year || '';
+  ui.editTags.value = (Array.isArray(b.tags) ? b.tags : []).join(', ');
+  ui.editCoverInput.value = '';
+  ui.editBookModal.classList.remove('hidden');
+}
+
 function renderFreeFlowContent(book, chapterFilterIdx = null) {
+  ui.readerOverlay.dataset.theme = state.readerTheme || 'dark';
+  ui.readerThemeSelect.value = state.readerTheme || 'dark';
   ui.readerArticle.style.setProperty('--reader-font', `${state.readerFontRem.toFixed(2)}rem`);
   ui.readerArticle.innerHTML = '';
 
@@ -2740,9 +2850,22 @@ function renderFreeFlowContent(book, chapterFilterIdx = null) {
       h.textContent = ec.heading;
       ui.readerArticle.append(h);
       for (const p of ec.paragraphs || []) {
+        const text = typeof p === 'string' ? p : p.text;
+        const wrap = document.createElement('div');
+        wrap.className = 'reader-para-wrap';
         const el = document.createElement('p');
-        el.textContent = typeof p === 'string' ? p : p.text;
-        ui.readerArticle.append(el);
+        el.textContent = text;
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'para-save-btn';
+        saveBtn.title = 'Save quote to bookmarks';
+        saveBtn.textContent = '🔖';
+        saveBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          saveHighlightBookmark(book, text);
+        });
+        wrap.append(el, saveBtn);
+        ui.readerArticle.append(wrap);
       }
     }
     return;
@@ -2758,14 +2881,119 @@ function renderFreeFlowContent(book, chapterFilterIdx = null) {
     return;
   }
   cues.forEach((cue, i) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'reader-para-wrap';
     const el = document.createElement('p');
     el.dataset.cueIdx = String(i);
     el.textContent = cue.text;
     el.addEventListener('click', () => {
       if (cue.startMs > 0 || i === 0) seekBookGlobal(cue.startMs / 1000, true);
     });
-    ui.readerArticle.append(el);
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'para-save-btn';
+    saveBtn.title = 'Save quote to bookmarks';
+    saveBtn.textContent = '🔖';
+    saveBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      saveHighlightBookmark(book, cue.text, cue.startMs / 1000);
+    });
+    wrap.append(el, saveBtn);
+    ui.readerArticle.append(wrap);
   });
+}
+
+async function saveHighlightBookmark(book, quote, timeSecOverride = null) {
+  const ch = book.chapters && book.chapters[state.activeChapterIdx];
+  const bm = {
+    id: makeId(),
+    bookId: book.id,
+    timeSec: timeSecOverride !== null ? timeSecOverride : getGlobalTimeSec(book),
+    chapterTitle: ch ? ch.title : '',
+    note: `"${quote.slice(0, 260)}${quote.length > 260 ? '…' : ''}"`,
+    createdAt: Date.now(),
+  };
+  await idbPut(STORE_BOOKMARKS, bm);
+  state.bookmarks.push(bm);
+  renderBookmarks();
+  setToast('Highlight saved to Bookmarks!', 'ok');
+}
+
+function runReaderSearch() {
+  const q = (ui.readerSearchInput.value || '').trim().toLowerCase();
+  // Remove previous highlights
+  ui.readerArticle.querySelectorAll('mark').forEach((m) => {
+    m.replaceWith(document.createTextNode(m.textContent || ''));
+  });
+  ui.readerArticle.normalize();
+  state.searchMatches = [];
+  state.searchMatchIdx = -1;
+  if (!q) {
+    ui.readerMatchCount.textContent = '0 / 0';
+    return;
+  }
+  const paras = ui.readerArticle.querySelectorAll('p, h2');
+  for (const el of paras) {
+    const txt = el.textContent || '';
+    const idx = txt.toLowerCase().indexOf(q);
+    if (idx >= 0) {
+      const frag = document.createDocumentFragment();
+      frag.append(document.createTextNode(txt.slice(0, idx)));
+      const mark = document.createElement('mark');
+      mark.textContent = txt.slice(idx, idx + q.length);
+      frag.append(mark);
+      frag.append(document.createTextNode(txt.slice(idx + q.length)));
+      el.textContent = '';
+      el.append(frag);
+      state.searchMatches.push(mark);
+    }
+  }
+  if (state.searchMatches.length > 0) {
+    state.searchMatchIdx = 0;
+    highlightActiveMatch();
+  } else {
+    ui.readerMatchCount.textContent = '0 / 0';
+  }
+}
+
+function highlightActiveMatch() {
+  state.searchMatches.forEach((m, i) => m.classList.toggle('current-match', i === state.searchMatchIdx));
+  const cur = state.searchMatches[state.searchMatchIdx];
+  if (cur) cur.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  ui.readerMatchCount.textContent = `${state.searchMatchIdx + 1} / ${state.searchMatches.length}`;
+}
+
+async function releaseWakeLock() {
+  try {
+    if (state.wakeLock) {
+      await state.wakeLock.release();
+      state.wakeLock = null;
+    }
+  } catch {}
+  if (ui.readerWakeBtn) ui.readerWakeBtn.classList.remove('btn-primary');
+}
+
+async function toggleWakeLock() {
+  if (!('wakeLock' in navigator)) {
+    setToast('Screen Wake Lock is not supported in this browser.', 'error');
+    return;
+  }
+  if (state.wakeLock) {
+    await releaseWakeLock();
+    setToast('Screen Wake Lock off.');
+    return;
+  }
+  try {
+    state.wakeLock = await navigator.wakeLock.request('screen');
+    ui.readerWakeBtn.classList.add('btn-primary');
+    state.wakeLock.addEventListener('release', () => {
+      state.wakeLock = null;
+      ui.readerWakeBtn.classList.remove('btn-primary');
+    });
+    setToast('Keeping screen awake while reading.', 'ok');
+  } catch (err) {
+    setToast(`Wake Lock error: ${err.message}`, 'error');
+  }
 }
 
 function openFreeFlowReader() {
@@ -2787,6 +3015,11 @@ function openFreeFlowReader() {
   }
   renderFreeFlowContent(book, null);
   ui.readerOverlay.classList.remove('hidden');
+  if (book.readerScrollTop > 0) {
+    requestAnimationFrame(() => {
+      ui.readerScroll.scrollTop = book.readerScrollTop;
+    });
+  }
   syncProgressUI();
   pushOverlayHistory('reader');
 }
@@ -3169,7 +3402,42 @@ ui.playBtn.addEventListener('click', () => {
 });
 // Free-Flow Reader & sticky mini play/pause ribbon controls
 ui.openFreeFlowBtn.addEventListener('click', openFreeFlowReader);
-ui.closeReaderBtn.addEventListener('click', () => ui.readerOverlay.classList.add('hidden'));
+ui.closeReaderBtn.addEventListener('click', () => {
+  releaseWakeLock();
+  ui.readerOverlay.classList.add('hidden');
+});
+ui.readerThemeSelect.addEventListener('change', () => {
+  state.readerTheme = ui.readerThemeSelect.value;
+  localStorage.setItem('bb_reader_theme', state.readerTheme);
+  ui.readerOverlay.dataset.theme = state.readerTheme;
+});
+ui.readerWakeBtn.addEventListener('click', toggleWakeLock);
+ui.readerSearchToggle.addEventListener('click', () => {
+  ui.readerSearchBar.classList.toggle('hidden');
+  if (!ui.readerSearchBar.classList.contains('hidden')) ui.readerSearchInput.focus();
+});
+ui.readerSearchInput.addEventListener('input', runReaderSearch);
+ui.readerPrevMatch.addEventListener('click', () => {
+  if (state.searchMatches.length === 0) return;
+  state.searchMatchIdx = (state.searchMatchIdx - 1 + state.searchMatches.length) % state.searchMatches.length;
+  highlightActiveMatch();
+});
+ui.readerNextMatch.addEventListener('click', () => {
+  if (state.searchMatches.length === 0) return;
+  state.searchMatchIdx = (state.searchMatchIdx + 1) % state.searchMatches.length;
+  highlightActiveMatch();
+});
+let readerScrollSaveTimer = null;
+ui.readerScroll.addEventListener('scroll', () => {
+  clearTimeout(readerScrollSaveTimer);
+  readerScrollSaveTimer = setTimeout(() => {
+    const book = getActiveBook();
+    if (book) {
+      book.readerScrollTop = ui.readerScroll.scrollTop;
+      idbPut(STORE_BOOKS, book);
+    }
+  }, 400);
+});
 ui.readerChapterSelect.addEventListener('change', () => {
   const book = getActiveBook();
   if (!book) return;
@@ -3208,6 +3476,10 @@ ui.audio.addEventListener('pause', () => {
   state.pausedAt = Date.now();
   state.lastTickAt = 0;
   persistPosition(true);
+  if (state.autoSyncOnPause) {
+    if (getDbxState().token) runDropboxSync();
+    if (getGdState().token) runGoogleDriveSync();
+  }
 });
 ui.audio.addEventListener('timeupdate', () => {
   syncProgressUI();
@@ -3381,6 +3653,47 @@ ui.gdDisconnectBtn.addEventListener('click', () => {
   localStorage.removeItem('bb_gd_token');
   refreshGdUI();
   setToast('Disconnected from Google Drive.');
+});
+ui.autoSyncToggle.checked = state.autoSyncOnPause;
+ui.autoSyncToggle.addEventListener('change', () => {
+  state.autoSyncOnPause = ui.autoSyncToggle.checked;
+  localStorage.setItem('bb_auto_sync', state.autoSyncOnPause ? '1' : '0');
+});
+
+// Edit book metadata & custom cover modal
+const closeEditBook = () => ui.editBookModal.classList.add('hidden');
+ui.closeEditBookBtn.addEventListener('click', closeEditBook);
+ui.cancelEditBookBtn.addEventListener('click', closeEditBook);
+ui.editBookModal.addEventListener('click', (e) => {
+  if (e.target === ui.editBookModal) closeEditBook();
+});
+ui.editBookForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const book = state.books.find((b) => b.id === state.editingBookId);
+  if (!book) return;
+  book.title = ui.editTitle.value.trim() || book.title;
+  book.author = ui.editAuthor.value.trim();
+  book.series = ui.editSeries.value.trim();
+  book.year = ui.editYear.value.trim();
+  book.tags = ui.editTags.value.split(',').map((t) => t.trim()).filter(Boolean);
+  const coverFile = ui.editCoverInput.files?.[0];
+  if (coverFile) {
+    book.coverBlob = coverFile;
+  }
+  await idbPut(STORE_BOOKS, book);
+  closeEditBook();
+  renderLibrary();
+  if (state.activeBookId === book.id) {
+    ui.nowTitle.textContent = book.title;
+    ui.nowAuthor.textContent = book.author || book.year || book.format.toUpperCase();
+    if (coverFile) {
+      if (state.activeCoverUrl) URL.revokeObjectURL(state.activeCoverUrl);
+      state.activeCoverUrl = URL.createObjectURL(coverFile);
+      renderStageCoverOrLyrics(book);
+      updateMediaSession(book);
+    }
+  }
+  setToast(`Updated "${book.title}".`, 'ok');
 });
 ui.speedSlider.addEventListener('input', () => applySpeed(ui.speedSlider.value, true));
 ui.speedInput.addEventListener('change', () => applySpeed(ui.speedInput.value, true));
