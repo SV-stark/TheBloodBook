@@ -30,11 +30,20 @@ const ui = {
   openSyncBtn: $('openSyncBtn'),
   syncModal: $('syncModal'),
   closeSyncBtn: $('closeSyncBtn'),
+  syncTabDbx: $('syncTabDbx'),
+  syncTabGdrive: $('syncTabGdrive'),
+  syncPaneDbx: $('syncPaneDbx'),
+  syncPaneGdrive: $('syncPaneGdrive'),
   dbxAppKey: $('dbxAppKey'),
   syncStatusText: $('syncStatusText'),
   dbxConnectBtn: $('dbxConnectBtn'),
   dbxSyncNowBtn: $('dbxSyncNowBtn'),
   dbxDisconnectBtn: $('dbxDisconnectBtn'),
+  gdClientId: $('gdClientId'),
+  gdStatusText: $('gdStatusText'),
+  gdConnectBtn: $('gdConnectBtn'),
+  gdSyncNowBtn: $('gdSyncNowBtn'),
+  gdDisconnectBtn: $('gdDisconnectBtn'),
   exportStateBtn: $('exportStateBtn'),
   importStateBtn: $('importStateBtn'),
   importInput: $('importInput'),
@@ -628,13 +637,171 @@ async function finishDropboxPkceIfPresent() {
   }
 }
 
+// ---------------- Shared Sync Merge & Payload Helpers ----------------
+async function mergeRemoteState(remote) {
+  if (!remote) return;
+  const bmMap = new Map(state.bookmarks.map((x) => [x.id, x]));
+  for (const rbm of remote.bookmarks || []) {
+    if (!bmMap.has(rbm.id)) {
+      bmMap.set(rbm.id, rbm);
+      await idbPut(STORE_BOOKMARKS, rbm);
+    }
+  }
+  state.bookmarks = Array.from(bmMap.values());
+
+  for (const rb of remote.books || []) {
+    const local = state.books.find((b) => b.title === rb.title && (b.author || '') === (rb.author || ''));
+    if (local && (rb.positionSec || 0) > (local.positionSec || 0)) {
+      local.positionSec = rb.positionSec;
+      if (typeof rb.playbackRate === 'number') local.playbackRate = rb.playbackRate;
+      await idbPut(STORE_BOOKS, local);
+    }
+  }
+
+  const stMap = new Map(state.stats.map((s) => [s.date, s]));
+  for (const rs of remote.stats || []) {
+    const cur = stMap.get(rs.date);
+    if (!cur || (rs.seconds || 0) > (cur.seconds || 0)) {
+      stMap.set(rs.date, rs);
+      await idbPut(STORE_STATS, rs);
+    }
+  }
+  state.stats = Array.from(stMap.values());
+}
+
+function buildSyncPayload() {
+  return {
+    updatedAt: new Date().toISOString(),
+    books: state.books.map(({ coverBlob, ...rest }) => rest),
+    bookmarks: state.bookmarks,
+    stats: state.stats,
+  };
+}
+
+// ---------------- Opt-in Google Drive Sync (appDataFolder JSON only) ----------------
+const GD_SYNC_FILE = 'thebloodbook-sync.json';
+const GD_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
+
+function getGdState() {
+  return {
+    clientId: localStorage.getItem('bb_gd_client_id') || '',
+    token: localStorage.getItem('bb_gd_token') || '',
+  };
+}
+
+function refreshGdUI() {
+  const { clientId, token } = getGdState();
+  ui.gdClientId.value = clientId;
+  if (token) {
+    ui.gdStatusText.textContent = 'Connected to Google Drive (appDataFolder JSON only).';
+    ui.gdConnectBtn.classList.add('hidden');
+    ui.gdSyncNowBtn.classList.remove('hidden');
+    ui.gdDisconnectBtn.classList.remove('hidden');
+  } else {
+    ui.gdStatusText.textContent = 'Not connected.';
+    ui.gdConnectBtn.classList.remove('hidden');
+    ui.gdSyncNowBtn.classList.add('hidden');
+    ui.gdDisconnectBtn.classList.add('hidden');
+  }
+}
+
+function startGoogleDriveAuth() {
+  const clientId = ui.gdClientId.value.trim();
+  if (!clientId) {
+    ui.gdStatusText.textContent = 'Enter your Google OAuth Client ID first.';
+    return;
+  }
+  localStorage.setItem('bb_gd_client_id', clientId);
+  const authUrl =
+    `https://accounts.google.com/o/oauth2/v2/auth` +
+    `?client_id=${encodeURIComponent(clientId)}` +
+    `&redirect_uri=${encodeURIComponent(DBX_REDIRECT)}` +
+    `&response_type=token` +
+    `&scope=${encodeURIComponent(GD_SCOPE)}` +
+    `&prompt=consent`;
+  window.location.href = authUrl;
+}
+
+async function finishGoogleDriveAuthIfPresent() {
+  const hash = window.location.hash;
+  if (!hash || !hash.includes('access_token=')) return;
+  const params = new URLSearchParams(hash.slice(1));
+  const token = params.get('access_token');
+  if (!token) return;
+  localStorage.setItem('bb_gd_token', token);
+  history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
+  refreshGdUI();
+  setToast('Connected to Google Drive!', 'ok');
+  await runGoogleDriveSync();
+}
+
+async function findGoogleDriveSyncFileId(token) {
+  const q = encodeURIComponent(`name='${GD_SYNC_FILE}' and trashed=false`);
+  const res = await fetch(`https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=${q}&fields=files(id,name)`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) throw new Error(`Drive list HTTP ${res.status}`);
+  const data = await res.json();
+  return data.files && data.files[0] ? data.files[0].id : null;
+}
+
+async function runGoogleDriveSync() {
+  const { token } = getGdState();
+  if (!token) return;
+  ui.gdStatusText.textContent = 'Syncing JSON state…';
+  try {
+    const fileId = await findGoogleDriveSyncFileId(token);
+    if (fileId) {
+      const dlRes = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (dlRes.ok) {
+        const remote = await dlRes.json();
+        await mergeRemoteState(remote);
+      }
+    }
+
+    const payloadJson = JSON.stringify(buildSyncPayload());
+    const boundary = `bloodbook_${Date.now()}`;
+    const metadata = fileId
+      ? { name: GD_SYNC_FILE }
+      : { name: GD_SYNC_FILE, parents: ['appDataFolder'] };
+    const body =
+      `--${boundary}\r\n` +
+      `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+      `${JSON.stringify(metadata)}\r\n` +
+      `--${boundary}\r\n` +
+      `Content-Type: application/json\r\n\r\n` +
+      `${payloadJson}\r\n` +
+      `--${boundary}--`;
+
+    const uploadUrl = fileId
+      ? `https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=multipart`
+      : `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart`;
+    const upRes = await fetch(uploadUrl, {
+      method: fileId ? 'PATCH' : 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body,
+    });
+    if (!upRes.ok) throw new Error(`Drive upload HTTP ${upRes.status}`);
+    ui.gdStatusText.textContent = `Synced at ${new Date().toLocaleTimeString()}`;
+    renderLibrary();
+    renderBookmarks();
+    setToast('Google Drive sync complete.', 'ok');
+  } catch (err) {
+    ui.gdStatusText.textContent = `Sync error: ${err.message}`;
+    setToast(`Google Drive sync error: ${err.message}`, 'error');
+  }
+}
+
 async function runDropboxSync() {
   const { token } = getDbxState();
   if (!token) return;
   ui.syncStatusText.textContent = 'Syncing JSON state…';
   try {
-    // 1. Download remote state (ignore 409 path/not_found)
-    let remote = null;
     const dlRes = await fetch('https://content.dropboxapi.com/2/files/download', {
       method: 'POST',
       headers: {
@@ -643,46 +810,9 @@ async function runDropboxSync() {
       },
     });
     if (dlRes.ok) {
-      remote = await dlRes.json();
-    }
-    // 2. Merge remote -> local (max position, union bookmarks, max daily seconds)
-    if (remote) {
-      const bmMap = new Map(state.bookmarks.map((x) => [x.id, x]));
-      for (const rbm of remote.bookmarks || []) {
-        if (!bmMap.has(rbm.id)) {
-          bmMap.set(rbm.id, rbm);
-          await idbPut(STORE_BOOKMARKS, rbm);
-        }
-      }
-      state.bookmarks = Array.from(bmMap.values());
-
-      for (const rb of remote.books || []) {
-        const local = state.books.find((b) => b.title === rb.title && (b.author || '') === (rb.author || ''));
-        if (local && (rb.positionSec || 0) > (local.positionSec || 0)) {
-          local.positionSec = rb.positionSec;
-          if (typeof rb.playbackRate === 'number') local.playbackRate = rb.playbackRate;
-          await idbPut(STORE_BOOKS, local);
-        }
-      }
-
-      const stMap = new Map(state.stats.map((s) => [s.date, s]));
-      for (const rs of remote.stats || []) {
-        const cur = stMap.get(rs.date);
-        if (!cur || (rs.seconds || 0) > (cur.seconds || 0)) {
-          stMap.set(rs.date, rs);
-          await idbPut(STORE_STATS, rs);
-        }
-      }
-      state.stats = Array.from(stMap.values());
+      await mergeRemoteState(await dlRes.json());
     }
 
-    // 3. Upload merged compact JSON state
-    const payload = {
-      updatedAt: new Date().toISOString(),
-      books: state.books.map(({ coverBlob, ...rest }) => rest),
-      bookmarks: state.bookmarks,
-      stats: state.stats,
-    };
     const upRes = await fetch('https://content.dropboxapi.com/2/files/upload', {
       method: 'POST',
       headers: {
@@ -690,7 +820,7 @@ async function runDropboxSync() {
         'Content-Type': 'application/octet-stream',
         'Dropbox-API-Arg': JSON.stringify({ path: DBX_SYNC_PATH, mode: 'overwrite', mute: true }),
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(buildSyncPayload()),
     });
     if (!upRes.ok) throw new Error(`Upload HTTP ${upRes.status}`);
     ui.syncStatusText.textContent = `Synced at ${new Date().toLocaleTimeString()}`;
@@ -2461,14 +2591,27 @@ if ('showDirectoryPicker' in window && !window.matchMedia('(pointer: coarse)').m
   ui.pickFolderBtn.addEventListener('click', addLocalFolderZeroCopy);
 }
 
-// Dropbox opt-in sync modal
+// Cloud sync modal (Dropbox PKCE + Google Drive appDataFolder)
 ui.openSyncBtn.addEventListener('click', () => {
   refreshSyncUI();
+  refreshGdUI();
   ui.syncModal.classList.remove('hidden');
 });
 ui.closeSyncBtn.addEventListener('click', () => ui.syncModal.classList.add('hidden'));
 ui.syncModal.addEventListener('click', (e) => {
   if (e.target === ui.syncModal) ui.syncModal.classList.add('hidden');
+});
+ui.syncTabDbx.addEventListener('click', () => {
+  ui.syncTabDbx.classList.add('active');
+  ui.syncTabGdrive.classList.remove('active');
+  ui.syncPaneDbx.classList.remove('hidden');
+  ui.syncPaneGdrive.classList.add('hidden');
+});
+ui.syncTabGdrive.addEventListener('click', () => {
+  ui.syncTabGdrive.classList.add('active');
+  ui.syncTabDbx.classList.remove('active');
+  ui.syncPaneGdrive.classList.remove('hidden');
+  ui.syncPaneDbx.classList.add('hidden');
 });
 ui.dbxConnectBtn.addEventListener('click', startDropboxPkce);
 ui.dbxSyncNowBtn.addEventListener('click', runDropboxSync);
@@ -2476,6 +2619,13 @@ ui.dbxDisconnectBtn.addEventListener('click', () => {
   localStorage.removeItem('bb_dbx_token');
   refreshSyncUI();
   setToast('Disconnected from Dropbox.');
+});
+ui.gdConnectBtn.addEventListener('click', startGoogleDriveAuth);
+ui.gdSyncNowBtn.addEventListener('click', runGoogleDriveSync);
+ui.gdDisconnectBtn.addEventListener('click', () => {
+  localStorage.removeItem('bb_gd_token');
+  refreshGdUI();
+  setToast('Disconnected from Google Drive.');
 });
 ui.speedSlider.addEventListener('input', () => applySpeed(ui.speedSlider.value, true));
 ui.speedInput.addEventListener('change', () => applySpeed(ui.speedInput.value, true));
@@ -2748,6 +2898,7 @@ async function requestPersistentStorage() {
   state.stats = await idbAll(STORE_STATS);
   await loadWasm();
   await finishDropboxPkceIfPresent();
+  await finishGoogleDriveAuthIfPresent();
   renderLibrary();
   if (state.books.length > 0) {
     await selectBook(state.books[0].id);

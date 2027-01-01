@@ -30,7 +30,7 @@ TheBloodBook runs entirely inside your browser with **zero server uploads, zero 
 - **Resumable HTTP Range URLs** — Paste any CORS-enabled `206 Partial Content` URL (`.m4b`, `.mp3`, or `.zip`) to stream or lazily fetch one track at a time, parse `moov`/ZIP headers via byte ranges, and pause/resume offline caching into **OPFS** using `Range` + `If-Range` (`ETag`).
 - **Library Grid View & Listening Stats** — Full-screen cover-art shelf with a **Continue Listening** row, daily **streak / total hours / finished** stats, live search, source filters (`All`, `OPFS Offline`, `URL`, `Local`, `Finished`), sorting, and one-click deletion (cleans up IndexedDB + OPFS).
 - **Audio FX & Precision Playback** — Dual book-wide and chapter/track scrubbers, custom speed popover (`0.50×`–`4.00×`, `0.05×` step, `preservesPitch = true`), **Smart Auto-Rewind** (3–8s after pause ≥1m), **Voice Boost** (compressor + vocal gain), **Skip Silence**, `−15s` / `+30s` skip, sleep timer (fixed or end of chapter/track), keyboard shortcuts, and **Media Session API**.
-- **Bookmarks, Backups & Opt-in Sync** — Save timestamped notes tied to chapters, export/import portable JSON backups, or connect your own **Dropbox (OAuth 2.0 PKCE)** App Key to sync *only* the tiny JSON state across devices.
+- **Bookmarks, Backups & Opt-in Sync** — Save timestamped notes tied to chapters, export/import portable JSON backups, or connect your own **Dropbox (OAuth 2.0 PKCE)** or **Google Drive (`drive.appdata`)** credentials to sync *only* the tiny JSON state across devices.
 - **Adaptive Multi-Device PWA** — Responsive layout tailored for desktop, tablet, and Android phones with stale-while-revalidate Service Worker caching and `navigator.storage.persist()`.
 
 ### Device-Adaptive Layout

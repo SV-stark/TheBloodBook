@@ -256,25 +256,48 @@
     </div>
   </section>
 
-  <!-- Opt-in Cloud Sync Modal (Dropbox OAuth PKCE, JSON state only) -->
-  <div id="syncModal" class="modal-backdrop hidden" role="dialog" aria-label="Dropbox sync">
+  <!-- Opt-in Cloud Sync Modal (Dropbox PKCE / Google Drive appDataFolder, JSON state only) -->
+  <div id="syncModal" class="modal-backdrop hidden" role="dialog" aria-label="Cloud sync">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>Opt-in Sync (Dropbox)</h3>
+        <h3>Opt-in Sync</h3>
         <button id="closeSyncBtn" class="btn btn-sm btn-ghost" type="button">✕</button>
       </div>
+      <div class="tabs">
+        <button id="syncTabDbx" class="tab-btn active" type="button">Dropbox</button>
+        <button id="syncTabGdrive" class="tab-btn" type="button">Google Drive</button>
+      </div>
       <p style="margin:0;font-size:0.84rem;color:var(--text-dim);">
-        Syncs only your tiny JSON state (<code>positions</code>, <code>bookmarks</code>, <code>notes</code>, <code>speed</code>, <code>stats</code>) directly between your browser and Dropbox. Audio files never leave your device.
+        Syncs only your tiny JSON state (<code>positions</code>, <code>bookmarks</code>, <code>notes</code>, <code>speed</code>, <code>stats</code>). Audio files never leave your device.
       </p>
-      <label style="display:grid;gap:4px;font-size:0.82rem;">
-        <span>Dropbox App Key</span>
-        <input id="dbxAppKey" class="input" type="text" placeholder="Your Dropbox App Key (PKCE enabled)">
-      </label>
-      <div id="syncStatusText" style="font-size:0.8rem;color:var(--text-dim);">Not connected.</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button id="dbxConnectBtn" class="btn btn-sm btn-primary" type="button">Connect Dropbox</button>
-        <button id="dbxSyncNowBtn" class="btn btn-sm hidden" type="button">Sync Now</button>
-        <button id="dbxDisconnectBtn" class="btn btn-sm btn-ghost hidden" type="button">Disconnect</button>
+
+      <div id="syncPaneDbx" style="display:grid;gap:10px;">
+        <label style="display:grid;gap:4px;font-size:0.82rem;">
+          <span>Dropbox App Key</span>
+          <input id="dbxAppKey" class="input" type="text" placeholder="Your Dropbox App Key (PKCE enabled)">
+        </label>
+        <div id="syncStatusText" style="font-size:0.8rem;color:var(--text-dim);">Not connected.</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="dbxConnectBtn" class="btn btn-sm btn-primary" type="button">Connect Dropbox</button>
+          <button id="dbxSyncNowBtn" class="btn btn-sm hidden" type="button">Sync Now</button>
+          <button id="dbxDisconnectBtn" class="btn btn-sm btn-ghost hidden" type="button">Disconnect</button>
+        </div>
+      </div>
+
+      <div id="syncPaneGdrive" class="hidden" style="display:grid;gap:10px;">
+        <label style="display:grid;gap:4px;font-size:0.82rem;">
+          <span>Google OAuth Client ID (Web app)</span>
+          <input id="gdClientId" class="input" type="text" placeholder="123456-abc.apps.googleusercontent.com">
+        </label>
+        <div style="font-size:0.74rem;color:var(--text-muted);">
+          Uses hidden <code>appDataFolder</code> scope (<code>drive.appdata</code>) — no access to your other Drive files.
+        </div>
+        <div id="gdStatusText" style="font-size:0.8rem;color:var(--text-dim);">Not connected.</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="gdConnectBtn" class="btn btn-sm btn-primary" type="button">Connect Google Drive</button>
+          <button id="gdSyncNowBtn" class="btn btn-sm hidden" type="button">Sync Now</button>
+          <button id="gdDisconnectBtn" class="btn btn-sm btn-ghost hidden" type="button">Disconnect</button>
+        </div>
       </div>
     </div>
   </div>
