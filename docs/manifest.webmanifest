@@ -2,7 +2,7 @@
   "name": "TheBloodBook",
   "short_name": "BloodBook",
   "description": "Local-first M4B & MP3 audiobook player powered by Blood WebAssembly. Zero uploads, embedded chapters, resumable URLs, offline PWA.",
-  "start_url": "./player.html",
+  "start_url": "./player.html?view=library",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",

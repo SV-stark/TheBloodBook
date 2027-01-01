@@ -2905,7 +2905,14 @@ async function requestPersistentStorage() {
   }
   const params = new URLSearchParams(window.location.search);
   const qUrl = params.get('url');
+  const openLibrary =
+    params.get('view') === 'library' ||
+    (!qUrl && window.matchMedia('(display-mode: standalone)').matches);
   if (qUrl) {
     await addUrlBook(qUrl, false);
+  } else if (openLibrary) {
+    renderLibraryGrid();
+    ui.libraryOverlay.classList.remove('hidden');
+    setBottomNavActive('library');
   }
 })();
