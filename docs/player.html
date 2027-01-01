@@ -24,7 +24,7 @@
       <div class="pane-body">
         <div id="dropZone" class="add-box">
           <div style="font-size:0.86rem;font-weight:600;">Add Audiobook</div>
-          <div style="font-size:0.76rem;color:var(--text-dim);margin-top:2px;">Drop <code>.m4b</code> or <code>.mp3</code> — never uploaded</div>
+          <div style="font-size:0.76rem;color:var(--text-dim);margin-top:2px;">Drop <code>.m4b</code> or <code>.mp3</code> files (multiple MP3s auto-group as 1 book)</div>
           <div class="add-actions">
             <button id="pickFileBtn" class="btn btn-sm btn-primary" type="button">Open File</button>
             <button id="toggleUrlBtn" class="btn btn-sm" type="button">From URL</button>
@@ -32,7 +32,7 @@
           <input id="fileInput" type="file" accept=".m4b,.mp3,.m4a,.mp4,audio/*" multiple hidden>
 
           <form id="urlForm" class="url-form hidden">
-            <input id="urlInput" class="input" type="url" placeholder="https://.../book.m4b" required>
+            <input id="urlInput" class="input" type="url" placeholder="https://.../book.m4b or playlist.m3u" required>
             <div style="display:flex;gap:8px;align-items:center;font-size:0.76rem;color:var(--text-dim);">
               <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
                 <input id="saveOfflineToggle" type="checkbox">

@@ -90,6 +90,7 @@ const state = {
   books: [],
   bookmarks: [],
   activeBookId: null,
+  activeTrackIdx: 0,
   activeObjectUrl: null,
   activeCoverUrl: null,
   activeChapterIdx: -1,
@@ -101,6 +102,7 @@ const state = {
   isSeekingBook: false,
   isSeekingChapter: false,
   gridFilter: 'all',
+  transientMultiFiles: new Map(), // bookId -> File[] (when OPFS unavailable)
 };
 
 // ---------------- Helpers ----------------
@@ -416,8 +418,98 @@ async function removeOpfsFile(opfsName) {
   if (!(await opfsSupported()) || !opfsName) return;
   try {
     const root = await navigator.storage.getDirectory();
-    await root.removeEntry(opfsName);
+    if (opfsName.includes('/')) {
+      const [dirName, fileName] = opfsName.split('/');
+      const dir = await root.getDirectoryHandle(dirName, { create: false });
+      await dir.removeEntry(fileName);
+    } else {
+      await root.removeEntry(opfsName);
+    }
   } catch {}
+}
+
+async function saveTrackToOpfs(bookId, idx, file) {
+  if (!(await opfsSupported())) return null;
+  const root = await navigator.storage.getDirectory();
+  const dir = await root.getDirectoryHandle(bookId, { create: true });
+  const fileName = `${String(idx).padStart(3, '0')}.mp3`;
+  const fh = await dir.getFileHandle(fileName, { create: true });
+  const writable = await fh.createWritable();
+  await writable.write(file);
+  await writable.close();
+  return `${bookId}/${fileName}`;
+}
+
+async function readOpfsPath(opfsPath) {
+  if (!(await opfsSupported()) || !opfsPath) return null;
+  try {
+    const root = await navigator.storage.getDirectory();
+    if (opfsPath.includes('/')) {
+      const [dirName, fileName] = opfsPath.split('/');
+      const dir = await root.getDirectoryHandle(dirName, { create: false });
+      const fh = await dir.getFileHandle(fileName, { create: false });
+      return await fh.getFile();
+    }
+    const fh = await root.getFileHandle(opfsPath, { create: false });
+    return await fh.getFile();
+  } catch {
+    return null;
+  }
+}
+
+async function removeOpfsDir(dirName) {
+  if (!(await opfsSupported()) || !dirName) return;
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(dirName, { recursive: true });
+  } catch {}
+}
+
+function probeAudioDurationMs(fileOrUrl) {
+  return new Promise((resolve) => {
+    const a = new Audio();
+    a.preload = 'metadata';
+    const isFile = fileOrUrl instanceof Blob;
+    const url = isFile ? URL.createObjectURL(fileOrUrl) : fileOrUrl;
+    let settled = false;
+    const done = (ms) => {
+      if (settled) return;
+      settled = true;
+      a.src = '';
+      if (isFile) URL.revokeObjectURL(url);
+      resolve(ms);
+    };
+    const timer = setTimeout(() => done(0), 6000);
+    a.addEventListener('loadedmetadata', () => {
+      clearTimeout(timer);
+      done(Number.isFinite(a.duration) ? Math.round(a.duration * 1000) : 0);
+    }, { once: true });
+    a.addEventListener('error', () => {
+      clearTimeout(timer);
+      done(0);
+    }, { once: true });
+    a.src = url;
+  });
+}
+
+function naturalSortFiles(files) {
+  return Array.from(files).sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+  );
+}
+
+function rebuildMultiChapters(book) {
+  let cursorMs = 0;
+  const chapters = [];
+  for (const t of book.tracks || []) {
+    t.startMs = cursorMs;
+    const dur = Math.max(0, t.durationMs || 0);
+    t.endMs = cursorMs + dur;
+    chapters.push({ title: t.title || cleanFileName(t.fileName), start_ms: t.startMs, end_ms: t.endMs, trackIdx: t.index });
+    cursorMs += dur;
+  }
+  book.durationMs = cursorMs;
+  book.chapters = chapters;
 }
 
 // ---------------- Resumable URL Download to OPFS ----------------
@@ -560,9 +652,173 @@ async function addLocalFile(file) {
   }
 }
 
+async function addMultiMp3Files(fileList) {
+  const sorted = naturalSortFiles(fileList).filter((f) => /\.mp3$/i.test(f.name) || f.type === 'audio/mpeg');
+  if (sorted.length === 0) return;
+  if (sorted.length === 1) {
+    await addLocalFile(sorted[0]);
+    return;
+  }
+  setToast(`Grouping ${sorted.length} MP3 tracks into one audiobook…`);
+  try {
+    const id = makeId();
+    const firstParsed = await parseBookFromReader(makeFileReader(sorted[0]), sorted[0].name);
+    const meta0 = firstParsed.parsed || {};
+    const coverBlob = firstParsed.coverBlob || null;
+    const tracks = [];
+    let allSavedToOpfs = true;
+    let totalBytes = 0;
+
+    for (let i = 0; i < sorted.length; i++) {
+      const f = sorted[i];
+      totalBytes += f.size;
+      setToast(`Indexing track ${i + 1}/${sorted.length}: ${f.name}…`);
+      let tMeta = null;
+      try {
+        const res = await parseBookFromReader(makeFileReader(f), f.name);
+        tMeta = res.parsed;
+      } catch {}
+      const durationMs = await probeAudioDurationMs(f);
+      let opfsPath = null;
+      try {
+        opfsPath = await saveTrackToOpfs(id, i, f);
+      } catch {
+        allSavedToOpfs = false;
+      }
+      tracks.push({
+        index: i,
+        title: (tMeta && tMeta.title) || cleanFileName(f.name),
+        fileName: f.name,
+        url: null,
+        opfsPath,
+        durationMs,
+        startMs: 0,
+        endMs: 0,
+      });
+    }
+
+    if (!allSavedToOpfs) {
+      state.transientMultiFiles.set(id, sorted);
+    }
+
+    const book = {
+      id,
+      source: allSavedToOpfs ? 'opfs' : 'local',
+      opfsDir: allSavedToOpfs ? id : null,
+      opfsName: null,
+      fileName: sorted[0].name,
+      url: null,
+      etag: '',
+      totalBytes,
+      bytesDownloaded: totalBytes,
+      offlineReady: allSavedToOpfs,
+      format: 'mp3-multi',
+      title: meta0.album || meta0.title || cleanFileName(sorted[0].name).replace(/\s*[-_]*\s*(ch(apter)?|part|track)?\s*\d+$/i, '').trim() || 'MP3 Audiobook',
+      author: meta0.author || '',
+      album: meta0.album || '',
+      narrator: meta0.narrator || '',
+      year: meta0.year || '',
+      durationMs: 0,
+      tracks,
+      chapters: [],
+      coverBlob,
+      positionSec: 0,
+      activeTrackIdx: 0,
+      playbackRate: 1,
+      addedAt: Date.now(),
+    };
+    rebuildMultiChapters(book);
+    await idbPut(STORE_BOOKS, book);
+    state.books.unshift(book);
+    renderLibrary();
+    await selectBook(book.id);
+    setToast(`Added "${book.title}" · ${tracks.length} tracks`, 'ok');
+  } catch (err) {
+    console.error(err);
+    setToast(`Could not import multi-MP3 book: ${err.message}`, 'error');
+  }
+}
+
+async function addM3uPlaylist(rawUrl) {
+  const res = await fetch(rawUrl);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const text = await res.text();
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const tracks = [];
+  let pendingTitle = '';
+  let idx = 0;
+  for (const line of lines) {
+    if (line.startsWith('#EXTINF:')) {
+      const comma = line.indexOf(',');
+      pendingTitle = comma >= 0 ? line.slice(comma + 1).trim() : '';
+    } else if (!line.startsWith('#')) {
+      const resolvedUrl = new URL(line, rawUrl).toString();
+      const name = decodeURIComponent(new URL(resolvedUrl).pathname.split('/').pop() || `track-${idx + 1}.mp3`);
+      tracks.push({
+        index: idx,
+        title: pendingTitle || cleanFileName(name),
+        fileName: name,
+        url: resolvedUrl,
+        opfsPath: null,
+        durationMs: 0,
+        startMs: 0,
+        endMs: 0,
+      });
+      pendingTitle = '';
+      idx++;
+    }
+  }
+  if (tracks.length === 0) throw new Error('Playlist contains no track URLs');
+
+  const u = new URL(rawUrl);
+  const bookTitle = cleanFileName(decodeURIComponent(u.pathname.split('/').pop() || 'MP3 Playlist').replace(/\.m3u8?$/i, ''));
+  const book = {
+    id: makeId(),
+    source: 'url',
+    opfsDir: null,
+    opfsName: null,
+    fileName: bookTitle,
+    url: rawUrl,
+    etag: '',
+    supportsRange: true,
+    totalBytes: 0,
+    bytesDownloaded: 0,
+    offlineReady: false,
+    format: 'mp3-multi',
+    title: bookTitle,
+    author: '',
+    album: '',
+    narrator: '',
+    year: '',
+    durationMs: 0,
+    tracks,
+    chapters: [],
+    coverBlob: null,
+    positionSec: 0,
+    activeTrackIdx: 0,
+    playbackRate: 1,
+    addedAt: Date.now(),
+  };
+  rebuildMultiChapters(book);
+  await idbPut(STORE_BOOKS, book);
+  state.books.unshift(book);
+  renderLibrary();
+  await selectBook(book.id);
+  setToast(`Loaded playlist "${book.title}" · ${tracks.length} tracks`, 'ok');
+}
+
 async function addUrlBook(rawUrl, startDownload = false) {
   const url = rawUrl.trim();
   if (!url) return;
+  if (/\.m3u8?(\?|$)/i.test(url)) {
+    setToast('Loading M3U playlist…');
+    try {
+      await addM3uPlaylist(url);
+    } catch (err) {
+      setToast(`Playlist load failed (check CORS): ${err.message}`, 'error');
+    }
+    return;
+  }
   setToast('Probing URL for Range & CORS support…');
   try {
     const probeRes = await fetch(url, { headers: { Range: 'bytes=0-31' } });
@@ -792,7 +1048,9 @@ function renderLibraryGrid() {
 async function deleteBook(bookId) {
   const book = state.books.find((b) => b.id === bookId);
   if (!book) return;
+  if (book.opfsDir) await removeOpfsDir(book.opfsDir);
   if (book.opfsName) await removeOpfsFile(book.opfsName);
+  state.transientMultiFiles.delete(bookId);
   await idbDelete(STORE_BOOKS, bookId);
   for (const bm of state.bookmarks.filter((x) => x.bookId === bookId)) {
     await idbDelete(STORE_BOOKMARKS, bm.id);
@@ -856,9 +1114,14 @@ function renderChapters() {
     timeSpan.textContent = fmtTime(ch.start_ms / 1000);
     btn.append(titleSpan, timeSpan);
     btn.addEventListener('click', () => {
-      ui.audio.currentTime = ch.start_ms / 1000;
-      ui.audio.play().catch(() => {});
+      if (book.format === 'mp3-multi' && Array.isArray(book.tracks) && book.tracks.length > 0) {
+        loadMultiTrack(book, idx, 0, true);
+      } else {
+        ui.audio.currentTime = ch.start_ms / 1000;
+        ui.audio.play().catch(() => {});
+      }
       ui.rightPane.classList.remove('open');
+      setBottomNavActive('player');
     });
     ui.chapterList.append(btn);
   });
@@ -883,8 +1146,7 @@ function renderBookmarks() {
     jump.style.padding = '2px 6px';
     jump.textContent = `⏱ ${fmtTime(bm.timeSec)}${bm.chapterTitle ? ` · ${bm.chapterTitle}` : ''}`;
     jump.addEventListener('click', () => {
-      ui.audio.currentTime = bm.timeSec;
-      ui.audio.play().catch(() => {});
+      seekBookGlobal(bm.timeSec, true);
     });
     const del = document.createElement('button');
     del.type = 'button';
@@ -906,7 +1168,7 @@ function renderBookmarks() {
 }
 
 function updateOfflineUI(book) {
-  if (!book || book.source !== 'url') {
+  if (!book || book.source !== 'url' || book.format === 'mp3-multi') {
     ui.offlineBox.classList.add('hidden');
     return;
   }
@@ -950,11 +1212,100 @@ function updateMediaSession(book) {
   });
 }
 
+function getGlobalTimeSec(book) {
+  if (!book) return 0;
+  if (book.format === 'mp3-multi' && Array.isArray(book.tracks) && book.tracks[state.activeTrackIdx]) {
+    return (book.tracks[state.activeTrackIdx].startMs || 0) / 1000 + (ui.audio.currentTime || 0);
+  }
+  return ui.audio.currentTime || 0;
+}
+
+function seekBookGlobal(targetSec, autoPlay = false) {
+  const book = getActiveBook();
+  if (!book) return;
+  if (book.format === 'mp3-multi' && Array.isArray(book.tracks) && book.tracks.length > 0) {
+    const targetMs = Math.max(0, targetSec * 1000);
+    let idx = 0;
+    for (let i = 0; i < book.tracks.length; i++) {
+      if (targetMs >= (book.tracks[i].startMs || 0)) idx = i;
+      else break;
+    }
+    const localSec = Math.max(0, (targetMs - (book.tracks[idx].startMs || 0)) / 1000);
+    if (idx === state.activeTrackIdx && ui.audio.src) {
+      ui.audio.currentTime = localSec;
+      if (autoPlay) ui.audio.play().catch(() => {});
+    } else {
+      loadMultiTrack(book, idx, localSec, autoPlay);
+    }
+    return;
+  }
+  ui.audio.currentTime = Math.max(0, targetSec);
+  if (autoPlay) ui.audio.play().catch(() => {});
+}
+
+async function loadMultiTrack(book, trackIdx, localSec = 0, autoPlay = false) {
+  const tracks = book.tracks || [];
+  if (trackIdx < 0 || trackIdx >= tracks.length) return;
+  const track = tracks[trackIdx];
+  state.activeTrackIdx = trackIdx;
+  state.activeChapterIdx = trackIdx;
+  book.activeTrackIdx = trackIdx;
+
+  if (state.activeObjectUrl) {
+    URL.revokeObjectURL(state.activeObjectUrl);
+    state.activeObjectUrl = null;
+  }
+
+  let src = null;
+  if (track.opfsPath) {
+    const f = await readOpfsPath(track.opfsPath);
+    if (f) {
+      state.activeObjectUrl = URL.createObjectURL(f);
+      src = state.activeObjectUrl;
+    }
+  }
+  if (!src) {
+    const transient = state.transientMultiFiles.get(book.id);
+    if (transient && transient[trackIdx]) {
+      state.activeObjectUrl = URL.createObjectURL(transient[trackIdx]);
+      src = state.activeObjectUrl;
+    }
+  }
+  if (!src && track.url) {
+    src = track.url;
+  }
+
+  if (!src) {
+    ui.audio.removeAttribute('src');
+    setToast('Track file unavailable — re-open the MP3 folder to resume.', 'error');
+    return;
+  }
+
+  ui.audio.src = src;
+  applySpeed(book.playbackRate || 1, false);
+  ui.audio.addEventListener('loadedmetadata', () => {
+    if ((!track.durationMs || track.durationMs === 0) && Number.isFinite(ui.audio.duration)) {
+      track.durationMs = Math.round(ui.audio.duration * 1000);
+      rebuildMultiChapters(book);
+      idbPut(STORE_BOOKS, book);
+    }
+    if (localSec > 0 && Number.isFinite(ui.audio.duration) && localSec < ui.audio.duration) {
+      ui.audio.currentTime = localSec;
+    }
+    syncProgressUI();
+    if (autoPlay) ui.audio.play().catch(() => {});
+  }, { once: true });
+
+  renderChapters();
+  updateMediaSession(book);
+}
+
 async function selectBook(bookId, transientFile = null) {
   const book = state.books.find((b) => b.id === bookId);
   if (!book) return;
   state.activeBookId = bookId;
   state.activeChapterIdx = -1;
+  state.activeTrackIdx = book.activeTrackIdx || 0;
 
   if (state.activeObjectUrl) {
     URL.revokeObjectURL(state.activeObjectUrl);
@@ -977,7 +1328,17 @@ async function selectBook(bookId, transientFile = null) {
     img.alt = book.title;
     ui.coverFrame.append(img);
   } else {
-    ui.coverFrame.innerHTML = `<div class="cover-placeholder">${book.format === 'mp3' ? '🎵' : '🎧'}</div>`;
+    ui.coverFrame.innerHTML = `<div class="cover-placeholder">${book.format.startsWith('mp3') ? '🎵' : '🎧'}</div>`;
+  }
+
+  if (book.format === 'mp3-multi' && Array.isArray(book.tracks) && book.tracks.length > 0) {
+    const startIdx = Math.min(book.activeTrackIdx || 0, book.tracks.length - 1);
+    const localSec = Math.max(0, (book.positionSec || 0) - ((book.tracks[startIdx].startMs || 0) / 1000));
+    await loadMultiTrack(book, startIdx, localSec, false);
+    updateOfflineUI(book);
+    renderLibrary();
+    renderBookmarks();
+    return;
   }
 
   // Pick best playable source: OPFS -> transient local File -> remote URL
@@ -1035,8 +1396,12 @@ function findChapterIndex(chapters, ms) {
 function syncProgressUI() {
   const book = getActiveBook();
   if (!book) return;
-  const cur = ui.audio.currentTime || 0;
-  const dur = Number.isFinite(ui.audio.duration) && ui.audio.duration > 0 ? ui.audio.duration : (book.durationMs || 0) / 1000;
+  const isMulti = book.format === 'mp3-multi' && Array.isArray(book.tracks) && book.tracks.length > 0;
+  const trackDur = Number.isFinite(ui.audio.duration) && ui.audio.duration > 0 ? ui.audio.duration : 0;
+  const cur = isMulti ? getGlobalTimeSec(book) : (ui.audio.currentTime || 0);
+  const dur = isMulti
+    ? Math.max((book.durationMs || 0) / 1000, cur)
+    : (trackDur > 0 ? trackDur : (book.durationMs || 0) / 1000);
 
   if (!state.isSeekingBook) {
     ui.bookScrubber.value = dur > 0 ? String(Math.round((cur / dur) * 1000)) : '0';
@@ -1046,7 +1411,20 @@ function syncProgressUI() {
   ui.bookPct.textContent = dur > 0 ? `${Math.round((cur / dur) * 100)}%` : '0%';
 
   // Chapter tracking
-  if (book.chapters && book.chapters.length > 0) {
+  if (isMulti) {
+    const idx = state.activeTrackIdx;
+    const ch = book.tracks[idx];
+    const chDur = Math.max(0.1, trackDur || (ch.durationMs || 0) / 1000);
+    const chPos = Math.max(0, Math.min(chDur, ui.audio.currentTime || 0));
+    ui.chScrubGroup.classList.remove('hidden');
+    ui.nowChapter.textContent = ch.title;
+    ui.chLabel.textContent = `Track ${idx + 1} / ${book.tracks.length}`;
+    ui.chElapsed.textContent = fmtTime(chPos);
+    ui.chRemaining.textContent = `-${fmtTime(chDur - chPos)}`;
+    if (!state.isSeekingChapter) {
+      ui.chScrubber.value = String(Math.round((chPos / chDur) * 1000));
+    }
+  } else if (book.chapters && book.chapters.length > 0) {
     const idx = findChapterIndex(book.chapters, cur * 1000);
     if (idx !== state.activeChapterIdx) {
       if (state.sleepEndOfChapter && state.activeChapterIdx !== -1 && idx > state.activeChapterIdx) {
@@ -1079,11 +1457,24 @@ function syncProgressUI() {
 }
 
 // ---------------- Event Wiring ----------------
-ui.pickFileBtn.addEventListener('click', () => ui.fileInput.click());
-ui.fileInput.addEventListener('change', async () => {
-  for (const f of ui.fileInput.files || []) {
+async function handleSelectedFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (files.length === 0) return;
+  const mp3s = files.filter((f) => /\.mp3$/i.test(f.name) || f.type === 'audio/mpeg');
+  const others = files.filter((f) => !mp3s.includes(f));
+  if (mp3s.length > 1) {
+    await addMultiMp3Files(mp3s);
+  } else if (mp3s.length === 1) {
+    await addLocalFile(mp3s[0]);
+  }
+  for (const f of others) {
     await addLocalFile(f);
   }
+}
+
+ui.pickFileBtn.addEventListener('click', () => ui.fileInput.click());
+ui.fileInput.addEventListener('change', async () => {
+  await handleSelectedFiles(ui.fileInput.files);
   ui.fileInput.value = '';
 });
 
@@ -1095,9 +1486,7 @@ ui.dropZone.addEventListener('dragleave', () => ui.dropZone.classList.remove('dr
 ui.dropZone.addEventListener('drop', async (e) => {
   e.preventDefault();
   ui.dropZone.classList.remove('drag-over');
-  for (const f of e.dataTransfer?.files || []) {
-    await addLocalFile(f);
-  }
+  await handleSelectedFiles(e.dataTransfer?.files);
 });
 
 ui.toggleUrlBtn.addEventListener('click', () => ui.urlForm.classList.toggle('hidden'));
@@ -1132,9 +1521,26 @@ async function persistPosition(force) {
   const now = performance.now();
   if (!force && now - state.lastSaveAt < 3000) return;
   state.lastSaveAt = now;
-  book.positionSec = ui.audio.currentTime || 0;
+  book.positionSec = getGlobalTimeSec(book);
+  if (book.format === 'mp3-multi') book.activeTrackIdx = state.activeTrackIdx;
   await idbPut(STORE_BOOKS, book);
 }
+
+ui.audio.addEventListener('ended', () => {
+  const book = getActiveBook();
+  if (!book || book.format !== 'mp3-multi' || !Array.isArray(book.tracks)) return;
+  if (state.sleepEndOfChapter) {
+    state.sleepEndOfChapter = false;
+    ui.sleepSelect.value = '0';
+    setToast('Sleep timer paused at end of track.');
+    return;
+  }
+  if (state.activeTrackIdx + 1 < book.tracks.length) {
+    loadMultiTrack(book, state.activeTrackIdx + 1, 0, true);
+  } else {
+    setToast('Finished audiobook!', 'ok');
+  }
+});
 
 ui.back15Btn.addEventListener('click', () => { ui.audio.currentTime = Math.max(0, (ui.audio.currentTime || 0) - 15); });
 ui.fwd30Btn.addEventListener('click', () => { ui.audio.currentTime = (ui.audio.currentTime || 0) + 30; });
@@ -1142,27 +1548,43 @@ ui.fwd30Btn.addEventListener('click', () => { ui.audio.currentTime = (ui.audio.c
 ui.prevChBtn.addEventListener('click', () => {
   const book = getActiveBook();
   if (!book || !book.chapters.length) return;
+  if (book.format === 'mp3-multi') {
+    const target = Math.max(0, state.activeTrackIdx - 1);
+    loadMultiTrack(book, target, 0, !ui.audio.paused);
+    return;
+  }
   const target = Math.max(0, state.activeChapterIdx - 1);
   ui.audio.currentTime = book.chapters[target].start_ms / 1000;
 });
 ui.nextChBtn.addEventListener('click', () => {
   const book = getActiveBook();
   if (!book || !book.chapters.length) return;
+  if (book.format === 'mp3-multi') {
+    const target = Math.min(book.tracks.length - 1, state.activeTrackIdx + 1);
+    loadMultiTrack(book, target, 0, !ui.audio.paused);
+    return;
+  }
   const target = Math.min(book.chapters.length - 1, state.activeChapterIdx + 1);
   ui.audio.currentTime = book.chapters[target].start_ms / 1000;
 });
 
 ui.bookScrubber.addEventListener('input', () => { state.isSeekingBook = true; });
 ui.bookScrubber.addEventListener('change', () => {
-  const dur = ui.audio.duration || 0;
-  if (dur > 0) ui.audio.currentTime = (Number(ui.bookScrubber.value) / 1000) * dur;
+  const book = getActiveBook();
+  const dur = book && book.format === 'mp3-multi'
+    ? (book.durationMs || 0) / 1000
+    : (ui.audio.duration || 0);
+  if (dur > 0) seekBookGlobal((Number(ui.bookScrubber.value) / 1000) * dur, false);
   state.isSeekingBook = false;
 });
 
 ui.chScrubber.addEventListener('input', () => { state.isSeekingChapter = true; });
 ui.chScrubber.addEventListener('change', () => {
   const book = getActiveBook();
-  if (book && book.chapters[state.activeChapterIdx]) {
+  if (book && book.format === 'mp3-multi') {
+    const dur = ui.audio.duration || 0;
+    if (dur > 0) ui.audio.currentTime = (Number(ui.chScrubber.value) / 1000) * dur;
+  } else if (book && book.chapters[state.activeChapterIdx]) {
     const ch = book.chapters[state.activeChapterIdx];
     const start = ch.start_ms / 1000;
     const end = ch.end_ms > ch.start_ms ? ch.end_ms / 1000 : (ui.audio.duration || start);
@@ -1262,7 +1684,7 @@ ui.bookmarkForm.addEventListener('submit', async (e) => {
   const bm = {
     id: makeId(),
     bookId: book.id,
-    timeSec: ui.audio.currentTime || 0,
+    timeSec: getGlobalTimeSec(book),
     chapterTitle: ch ? ch.title : '',
     note: ui.bookmarkNote.value.trim(),
     createdAt: Date.now(),
