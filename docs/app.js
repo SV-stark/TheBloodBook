@@ -44,6 +44,11 @@ const ui = {
   gdConnectBtn: $('gdConnectBtn'),
   gdSyncNowBtn: $('gdSyncNowBtn'),
   gdDisconnectBtn: $('gdDisconnectBtn'),
+  mapModal: $('mapModal'),
+  closeMapBtn: $('closeMapBtn'),
+  cancelMapBtn: $('cancelMapBtn'),
+  applyMapBtn: $('applyMapBtn'),
+  mapRows: $('mapRows'),
   exportStateBtn: $('exportStateBtn'),
   importStateBtn: $('importStateBtn'),
   importInput: $('importInput'),
@@ -1114,16 +1119,14 @@ async function parseEpubToCues(epubFile, book) {
     }
 
     if (matchedCount > 0) {
-      const chapterCues = [];
-      for (let i = 0; i < audioChapters.length; i++) {
-        const ac = audioChapters[i];
-        const eIdx = mapping[i];
-        if (eIdx === null || eIdx === undefined) continue;
-        const distributed = distributeParagraphsOverRange(epubChapters[eIdx].paragraphs, ac.start_ms, ac.end_ms);
-        chapterCues.push(...distributed);
-      }
+      const chapterCues = buildCuesFromChapterMap(audioChapters, epubChapters, mapping);
       if (chapterCues.length > 0) {
-        return { cues: chapterCues.sort((a, b) => a.startMs - b.startMs), mode: `chapter (${matchedCount} matched)` };
+        return {
+          cues: chapterCues,
+          mode: `chapter (${matchedCount} matched)`,
+          epubChapters: epubChapters.map((ec) => ({ heading: ec.heading, paragraphs: ec.paragraphs })),
+          chapterMap: mapping,
+        };
       }
     }
   }
@@ -1135,7 +1138,81 @@ async function parseEpubToCues(epubFile, book) {
     Number.isFinite(ui.audio.duration) ? Math.round(ui.audio.duration * 1000) : 0,
     flatParagraphs.length * 4000
   );
-  return { cues: distributeParagraphsOverRange(flatParagraphs, 0, totalMs), mode: 'proportional' };
+  return {
+    cues: distributeParagraphsOverRange(flatParagraphs, 0, totalMs),
+    mode: 'proportional',
+    epubChapters: epubChapters.map((ec) => ({ heading: ec.heading, paragraphs: ec.paragraphs })),
+    chapterMap: [],
+  };
+}
+
+function buildCuesFromChapterMap(audioChapters, epubChapters, mapping) {
+  const chapterCues = [];
+  for (let i = 0; i < audioChapters.length; i++) {
+    const ac = audioChapters[i];
+    const eIdx = mapping[i];
+    if (eIdx === null || eIdx === undefined || !epubChapters[eIdx]) continue;
+    const distributed = distributeParagraphsOverRange(epubChapters[eIdx].paragraphs, ac.start_ms, ac.end_ms);
+    chapterCues.push(...distributed);
+  }
+  return chapterCues.sort((a, b) => a.startMs - b.startMs);
+}
+
+function openChapterMapModal() {
+  const book = getActiveBook();
+  if (!book || !Array.isArray(book.epubChapters) || book.epubChapters.length === 0) return;
+  const audioChapters = (book.chapters || []).filter((c) => (c.end_ms || 0) > (c.start_ms || 0));
+  if (audioChapters.length === 0) {
+    setToast('This audiobook has no chapters to map.', 'error');
+    return;
+  }
+  const curMap = Array.isArray(book.chapterMap) ? book.chapterMap.slice() : audioChapters.map(() => null);
+  ui.mapRows.innerHTML = '';
+
+  const selects = [];
+  audioChapters.forEach((ac, ai) => {
+    const row = document.createElement('div');
+    row.style.cssText = 'display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:center;font-size:0.82rem;';
+    const lbl = document.createElement('div');
+    lbl.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text);';
+    lbl.title = ac.title;
+    lbl.textContent = `${fmtTime(ac.start_ms / 1000)} · ${ac.title || `Ch. ${ai + 1}`}`;
+
+    const sel = document.createElement('select');
+    sel.className = 'select';
+    sel.style.cssText = 'padding:5px 7px;font-size:0.8rem;';
+    const noneOpt = document.createElement('option');
+    noneOpt.value = '';
+    noneOpt.textContent = '— Skip —';
+    sel.append(noneOpt);
+    book.epubChapters.forEach((ec, ei) => {
+      const opt = document.createElement('option');
+      opt.value = String(ei);
+      opt.textContent = `${ei + 1}. ${ec.heading.slice(0, 42)}`;
+      sel.append(opt);
+    });
+    if (curMap[ai] !== null && curMap[ai] !== undefined) {
+      sel.value = String(curMap[ai]);
+    }
+
+    // Auto-cascade: selecting EPUB chapter E for audio chapter A fills A+1..end in sequence
+    sel.addEventListener('change', () => {
+      if (sel.value === '') return;
+      const startE = Number(sel.value);
+      for (let k = ai + 1; k < selects.length; k++) {
+        const nextE = startE + (k - ai);
+        selects[k].value = nextE < book.epubChapters.length ? String(nextE) : '';
+      }
+    });
+
+    selects.push(sel);
+    row.append(lbl, sel);
+    ui.mapRows.append(row);
+  });
+
+  ui.mapModal._selects = selects;
+  ui.mapModal._audioChapters = audioChapters;
+  ui.mapModal.classList.remove('hidden');
 }
 
 async function attachTranscriptToActiveBook(file) {
@@ -1147,9 +1224,11 @@ async function attachTranscriptToActiveBook(file) {
   try {
     if (/\.epub$/i.test(file.name)) {
       setToast(`Extracting ${file.name}…`);
-      const { cues, mode } = await parseEpubToCues(file, book);
+      const { cues, mode, epubChapters, chapterMap } = await parseEpubToCues(file, book);
       book.transcript = cues;
       book.transcriptName = file.name;
+      if (epubChapters) book.epubChapters = epubChapters;
+      if (chapterMap) book.chapterMap = chapterMap;
       await idbPut(STORE_BOOKS, book);
       state.lyricsMode = true;
       state.activeCueIdx = -1;
@@ -1233,6 +1312,18 @@ function renderStageCoverOrLyrics(book) {
     hint.className = 'lyrics-hint';
     hint.textContent = 'Tap to show cover';
     ui.coverFrame.append(scroller, hint);
+    if (book && Array.isArray(book.epubChapters) && book.epubChapters.length > 0) {
+      const mapBtn = document.createElement('button');
+      mapBtn.type = 'button';
+      mapBtn.className = 'btn btn-sm';
+      mapBtn.style.cssText = 'position:absolute;bottom:8px;left:10px;padding:3px 9px;font-size:0.72rem;border-radius:999px;background:rgba(13,15,20,0.82);backdrop-filter:blur(6px);';
+      mapBtn.textContent = 'Map chapters';
+      mapBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openChapterMapModal();
+      });
+      ui.coverFrame.append(mapBtn);
+    }
     state.activeCueIdx = -1;
     syncLyricsHighlight(book);
     return;
@@ -2848,6 +2939,34 @@ ui.subtitleInput.addEventListener('change', async () => {
   const f = ui.subtitleInput.files?.[0];
   if (f) await attachTranscriptToActiveBook(f);
   ui.subtitleInput.value = '';
+});
+
+// EPUB chapter mapping modal handlers
+const closeMap = () => ui.mapModal.classList.add('hidden');
+ui.closeMapBtn.addEventListener('click', closeMap);
+ui.cancelMapBtn.addEventListener('click', closeMap);
+ui.mapModal.addEventListener('click', (e) => {
+  if (e.target === ui.mapModal) closeMap();
+});
+ui.applyMapBtn.addEventListener('click', async () => {
+  const book = getActiveBook();
+  const selects = ui.mapModal._selects || [];
+  const audioChapters = ui.mapModal._audioChapters || [];
+  if (!book || !Array.isArray(book.epubChapters)) return;
+  const mapping = selects.map((s) => (s.value === '' ? null : Number(s.value)));
+  const cues = buildCuesFromChapterMap(audioChapters, book.epubChapters, mapping);
+  if (cues.length === 0) {
+    setToast('Select at least one EPUB chapter to map.', 'error');
+    return;
+  }
+  book.chapterMap = mapping;
+  book.transcript = cues;
+  await idbPut(STORE_BOOKS, book);
+  closeMap();
+  state.activeCueIdx = -1;
+  renderStageCoverOrLyrics(book);
+  const count = mapping.filter((x) => x !== null).length;
+  setToast(`Applied custom mapping (${count} chapters synced).`, 'ok');
 });
 
 async function handleSelectedFiles(fileList) {

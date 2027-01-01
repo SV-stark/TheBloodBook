@@ -303,6 +303,24 @@
     </div>
   </div>
 
+  <!-- EPUB Chapter Mapping Modal -->
+  <div id="mapModal" class="modal-backdrop hidden" role="dialog" aria-label="Map EPUB chapters">
+    <div class="modal-card" style="width:min(540px,100%);max-height:82dvh;grid-template-rows:auto auto 1fr auto;">
+      <div class="modal-head">
+        <h3>Map EPUB Chapters</h3>
+        <button id="closeMapBtn" class="btn btn-sm btn-ghost" type="button">✕</button>
+      </div>
+      <p style="margin:0;font-size:0.82rem;color:var(--text-dim);">
+        Pick the EPUB chapter for any audio chapter — <strong>all following chapters auto-fill in sequence</strong>.
+      </p>
+      <div id="mapRows" style="overflow-y:auto;display:grid;gap:8px;padding-right:4px;"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button id="cancelMapBtn" class="btn btn-sm" type="button">Cancel</button>
+        <button id="applyMapBtn" class="btn btn-sm btn-primary" type="button">Apply Mapping</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Mobile Bottom Navigation (Android Phone PWA) -->
   <nav id="bottomNav" class="bottom-nav" aria-label="Primary">
     <button id="navPlayer" class="bottom-nav-btn active" type="button">
