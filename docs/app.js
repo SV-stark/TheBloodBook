@@ -57,6 +57,8 @@ const ui = {
   editYear: $('editYear'),
   editTags: $('editTags'),
   editCoverInput: $('editCoverInput'),
+  editUrlWrap: $('editUrlWrap'),
+  editUrlInput: $('editUrlInput'),
   mapModal: $('mapModal'),
   closeMapBtn: $('closeMapBtn'),
   cancelMapBtn: $('cancelMapBtn'),
@@ -2921,6 +2923,13 @@ function openEditBookModal(bookId) {
   ui.editYear.value = b.year || '';
   ui.editTags.value = (Array.isArray(b.tags) ? b.tags : []).join(', ');
   ui.editCoverInput.value = '';
+  if (b.source === 'url' || b.url || b.zipUrl) {
+    ui.editUrlWrap.classList.remove('hidden');
+    ui.editUrlInput.value = b.zipUrl || b.url || '';
+  } else {
+    ui.editUrlWrap.classList.add('hidden');
+    ui.editUrlInput.value = '';
+  }
   ui.editBookModal.classList.remove('hidden');
 }
 
@@ -3873,6 +3882,44 @@ ui.editBookForm.addEventListener('submit', async (e) => {
   if (coverFile) {
     book.coverBlob = coverFile;
   }
+  const newUrl = ui.editUrlInput.value.trim();
+  const oldUrl = book.zipUrl || book.url || '';
+  let urlReplaced = false;
+  let cacheKept = false;
+  if (newUrl && newUrl !== oldUrl && (book.source === 'url' || oldUrl)) {
+    try {
+      const probe = await fetch(newUrl, { headers: { Range: 'bytes=0-31' } });
+      if (probe.status !== 206 && probe.status !== 200) {
+        throw new Error(`HTTP ${probe.status}`);
+      }
+      const newEtag = probe.headers.get('etag') || '';
+      const cr = probe.headers.get('content-range') || '';
+      const m = cr.match(/\/(\d+)$/);
+      const newSize = m ? Number(m[1]) : Number(probe.headers.get('content-length') || 0);
+      const sameFile =
+        (newEtag && book.etag && newEtag === book.etag) ||
+        (newSize > 0 && book.totalBytes > 0 && newSize === book.totalBytes);
+
+      if (book.isRemoteZip) book.zipUrl = newUrl;
+      book.url = newUrl;
+      book.supportsRange = probe.status === 206;
+      if (newEtag) book.etag = newEtag;
+      if (newSize > 0) book.totalBytes = newSize;
+
+      if (sameFile) {
+        cacheKept = true;
+      } else if (!book.offlineReady && book.bytesDownloaded > 0) {
+        // Different file size/ETag -> safely reset partial download so bytes never corrupt
+        if (book.opfsName) await removeOpfsFile(book.opfsName);
+        book.bytesDownloaded = 0;
+        book.opfsName = null;
+      }
+      urlReplaced = true;
+    } catch (err) {
+      setToast(`New URL check failed: ${err.message}`, 'error');
+      return;
+    }
+  }
   await idbPut(STORE_BOOKS, book);
   closeEditBook();
   renderLibrary();
@@ -3885,8 +3932,25 @@ ui.editBookForm.addEventListener('submit', async (e) => {
       renderStageCoverOrLyrics(book);
       updateMediaSession(book);
     }
+    if (urlReplaced && !book.offlineReady && !book.isRemoteZip) {
+      const resumeAt = book.positionSec || 0;
+      const wasPlaying = !ui.audio.paused;
+      ui.audio.src = book.url;
+      ui.audio.addEventListener('loadedmetadata', () => {
+        if (resumeAt > 0 && resumeAt < ui.audio.duration) ui.audio.currentTime = resumeAt;
+        if (wasPlaying) ui.audio.play().catch(() => {});
+      }, { once: true });
+    }
+    updateOfflineUI(book);
   }
-  setToast(`Updated "${book.title}".`, 'ok');
+  setToast(
+    urlReplaced
+      ? cacheKept
+        ? `URL replaced — progress & partial cache preserved!`
+        : `URL replaced — progress, chapters & notes preserved!`
+      : `Updated "${book.title}".`,
+    'ok'
+  );
 });
 ui.speedSlider.addEventListener('input', () => applySpeed(ui.speedSlider.value, true));
 ui.speedInput.addEventListener('change', () => applySpeed(ui.speedInput.value, true));

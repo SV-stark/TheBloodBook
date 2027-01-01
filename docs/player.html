@@ -432,6 +432,10 @@
         <span>Custom Cover Image</span>
         <input id="editCoverInput" class="input" type="file" accept="image/*">
       </label>
+      <label id="editUrlWrap" class="hidden" style="display:grid;gap:4px;font-size:0.82rem;">
+        <span>Replace Stream URL <small style="color:var(--text-muted);font-weight:400;">(keeps progress, chapters, notes &amp; partial cache if ETag/size matches)</small></span>
+        <input id="editUrlInput" class="input" type="url" placeholder="https://.../fresh-link.m4b">
+      </label>
       <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button id="cancelEditBookBtn" class="btn btn-sm" type="button">Cancel</button>
         <button class="btn btn-sm btn-primary" type="submit">Save Changes</button>
