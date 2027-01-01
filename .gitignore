@@ -1,0 +1,28 @@
+# Blood / build scratch
+.blood/
+*.tmp
+*.bak
+*.log
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+
+# Keep docs/bloodbook.wasm committed for GitHub Pages!
+!docs/bloodbook.wasm
+
+# Local audio files (never accidentally commit audiobooks)
+*.m4b
+*.m4a
+*.mp3
+*.aax
+*.aa
+
+# Editors & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+node_modules/

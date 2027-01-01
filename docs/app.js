@@ -1,0 +1,1373 @@
+// TheBloodBook — Thin JS/PWA shim around Blood WebAssembly (`bloodbook.wasm`)
+// Zero server uploads: local File.slice() + OPFS + optional CORS HTTP Range URLs.
+
+const DB_NAME = 'thebloodbook-db';
+const DB_VERSION = 1;
+const STORE_BOOKS = 'books';
+const STORE_BOOKMARKS = 'bookmarks';
+
+const $ = (id) => document.getElementById(id);
+
+const ui = {
+  wasmStatus: $('wasmStatus'),
+  installBtn: $('installBtn'),
+  leftPane: $('leftPane'),
+  rightPane: $('rightPane'),
+  openLeftBtn: $('openLeftBtn'),
+  closeLeftBtn: $('closeLeftBtn'),
+  openRightBtn: $('openRightBtn'),
+  closeRightBtn: $('closeRightBtn'),
+  dropZone: $('dropZone'),
+  pickFileBtn: $('pickFileBtn'),
+  fileInput: $('fileInput'),
+  toggleUrlBtn: $('toggleUrlBtn'),
+  urlForm: $('urlForm'),
+  urlInput: $('urlInput'),
+  saveOfflineToggle: $('saveOfflineToggle'),
+  libraryList: $('libraryList'),
+  exportStateBtn: $('exportStateBtn'),
+  importStateBtn: $('importStateBtn'),
+  importInput: $('importInput'),
+  coverFrame: $('coverFrame'),
+  nowTitle: $('nowTitle'),
+  nowAuthor: $('nowAuthor'),
+  nowChapter: $('nowChapter'),
+  chScrubGroup: $('chapterScrubGroup'),
+  chScrubber: $('chScrubber'),
+  chElapsed: $('chElapsed'),
+  chLabel: $('chLabel'),
+  chRemaining: $('chRemaining'),
+  bookScrubber: $('bookScrubber'),
+  bookElapsed: $('bookElapsed'),
+  bookPct: $('bookPct'),
+  bookTotal: $('bookTotal'),
+  prevChBtn: $('prevChBtn'),
+  back15Btn: $('back15Btn'),
+  playBtn: $('playBtn'),
+  fwd30Btn: $('fwd30Btn'),
+  nextChBtn: $('nextChBtn'),
+  openGridBtn: $('openGridBtn'),
+  closeGridBtn: $('closeGridBtn'),
+  gridAddFileBtn: $('gridAddFileBtn'),
+  libraryOverlay: $('libraryOverlay'),
+  libraryCount: $('libraryCount'),
+  libraryGrid: $('libraryGrid'),
+  gridSearch: $('gridSearch'),
+  gridFilters: $('gridFilters'),
+  gridSort: $('gridSort'),
+  speedBtn: $('speedBtn'),
+  speedPopover: $('speedPopover'),
+  speedMinusBtn: $('speedMinusBtn'),
+  speedPlusBtn: $('speedPlusBtn'),
+  speedInput: $('speedInput'),
+  speedSlider: $('speedSlider'),
+  sleepSelect: $('sleepSelect'),
+  volumeRange: $('volumeRange'),
+  offlineBox: $('offlineBox'),
+  offlineLabel: $('offlineLabel'),
+  offlineBar: $('offlineBar'),
+  dlToggleBtn: $('dlToggleBtn'),
+  dlDeleteBtn: $('dlDeleteBtn'),
+  statusToast: $('statusToast'),
+  tabChapters: $('tabChapters'),
+  tabBookmarks: $('tabBookmarks'),
+  chaptersPanel: $('chaptersPanel'),
+  bookmarksPanel: $('bookmarksPanel'),
+  chapterSearch: $('chapterSearch'),
+  chapterList: $('chapterList'),
+  bookmarkForm: $('bookmarkForm'),
+  bookmarkNote: $('bookmarkNote'),
+  bookmarkList: $('bookmarkList'),
+  audio: $('audio'),
+};
+
+const state = {
+  wasm: null,
+  db: null,
+  books: [],
+  bookmarks: [],
+  activeBookId: null,
+  activeObjectUrl: null,
+  activeCoverUrl: null,
+  activeChapterIdx: -1,
+  lastSaveAt: 0,
+  sleepTimerEnd: null,
+  sleepEndOfChapter: false,
+  downloads: new Map(), // bookId -> { abortController, running }
+  deferredInstall: null,
+  isSeekingBook: false,
+  isSeekingChapter: false,
+  gridFilter: 'all',
+};
+
+// ---------------- Helpers ----------------
+const textDecoder = new TextDecoder();
+
+function fmtTime(sec) {
+  if (!Number.isFinite(sec) || sec < 0) sec = 0;
+  const s = Math.floor(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+function fmtBytes(n) {
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 ** 3)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 ** 2)).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n} B`;
+}
+
+function setToast(msg, kind = '') {
+  ui.statusToast.textContent = msg;
+  ui.statusToast.className = `status-toast ${kind}`.trim();
+}
+
+function cleanFileName(name) {
+  return decodeURIComponent(name || 'Untitled Audiobook')
+    .replace(/\.(m4b|mp3|m4a|mp4)$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function makeId() {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+// ---------------- Blood Wasm Loader ----------------
+async function loadWasm() {
+  try {
+    const res = await fetch('./bloodbook.wasm');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const bytes = await res.arrayBuffer();
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const e = instance.exports;
+    if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
+    state.wasm = e;
+    ui.wasmStatus.textContent = `bloodbook.wasm ready (${Math.round(bytes.byteLength / 1024)} KB)`;
+  } catch (err) {
+    console.error('Wasm load failed:', err);
+    ui.wasmStatus.textContent = 'wasm load failed';
+    setToast(`Failed to load bloodbook.wasm: ${err.message}`, 'error');
+  }
+}
+
+function callWasmJson(fnName, inputBytes, initialOutCap = 65536) {
+  const e = state.wasm;
+  if (!e || typeof e[fnName] !== 'function') {
+    throw new Error(`Wasm export ${fnName} not available`);
+  }
+  const inLen = inputBytes.byteLength;
+  const inPtr = e.blood_alloc(inLen, 16) >>> 0;
+  if (!inPtr) throw new Error('blood_alloc failed for input buffer');
+  try {
+    new Uint8Array(e.memory.buffer, inPtr, inLen).set(inputBytes);
+    let outCap = initialOutCap;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const outPtr = e.blood_alloc(outCap, 16) >>> 0;
+      if (!outPtr) throw new Error('blood_alloc failed for output buffer');
+      try {
+        const needed = e[fnName](inPtr, inLen, outPtr, outCap) >>> 0;
+        if (needed === 0) return null;
+        if (needed <= outCap) {
+          const outSlice = new Uint8Array(e.memory.buffer, outPtr, needed);
+          const jsonStr = textDecoder.decode(outSlice);
+          return JSON.parse(jsonStr);
+        }
+        outCap = needed + 64;
+      } finally {
+        e.blood_free(outPtr, outCap);
+      }
+    }
+    throw new Error('Wasm output buffer grew past retry limit');
+  } finally {
+    e.blood_free(inPtr, inLen);
+  }
+}
+
+function callWasmText(fnName, inputBytes, initialOutCap = 1024) {
+  const e = state.wasm;
+  if (!e || typeof e[fnName] !== 'function') return '';
+  const inLen = inputBytes.byteLength;
+  const inPtr = e.blood_alloc(inLen, 16) >>> 0;
+  if (!inPtr) return '';
+  try {
+    new Uint8Array(e.memory.buffer, inPtr, inLen).set(inputBytes);
+    let outCap = initialOutCap;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const outPtr = e.blood_alloc(outCap, 16) >>> 0;
+      if (!outPtr) return '';
+      try {
+        const needed = e[fnName](inPtr, inLen, outPtr, outCap) >>> 0;
+        if (needed === 0) return '';
+        if (needed <= outCap) {
+          return textDecoder.decode(new Uint8Array(e.memory.buffer, outPtr, needed));
+        }
+        outCap = needed + 32;
+      } finally {
+        e.blood_free(outPtr, outCap);
+      }
+    }
+    return '';
+  } finally {
+    e.blood_free(inPtr, inLen);
+  }
+}
+
+// ---------------- Byte-Range Adapters ----------------
+function makeFileReader(file) {
+  return {
+    size: file.size,
+    async read(start, endInclusive) {
+      const safeEnd = Math.min(endInclusive + 1, file.size);
+      const buf = await file.slice(start, safeEnd).arrayBuffer();
+      return new Uint8Array(buf);
+    },
+  };
+}
+
+function makeUrlReader(url, totalSize) {
+  return {
+    size: totalSize,
+    async read(start, endInclusive) {
+      const safeEnd = Math.min(endInclusive, totalSize - 1);
+      const res = await fetch(url, {
+        headers: { Range: `bytes=${start}-${safeEnd}` },
+      });
+      if (!res.ok && res.status !== 206) {
+        throw new Error(`Range request failed: HTTP ${res.status}`);
+      }
+      const buf = await res.arrayBuffer();
+      return new Uint8Array(buf);
+    },
+  };
+}
+
+function parseAtomHeaderJsFallback(hdr) {
+  if (hdr.byteLength < 8) return null;
+  const dv = new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength);
+  let size = dv.getUint32(0, false);
+  const type = String.fromCharCode(hdr[4], hdr[5], hdr[6], hdr[7]);
+  if (size === 1 && hdr.byteLength >= 16) {
+    size = Number(dv.getBigUint64(8, false));
+  }
+  return { type, size };
+}
+
+async function parseBookFromReader(reader, fileNameHint) {
+  const isMp3 = /\.mp3$/i.test(fileNameHint || '');
+  const headLen = Math.min(32, reader.size);
+  const head = await reader.read(0, headLen - 1);
+
+  // Check for MP3 ID3 header
+  if ((head.byteLength >= 3 && head[0] === 73 && head[1] === 68 && head[2] === 51) || isMp3) {
+    if (head.byteLength >= 10 && head[0] === 73 && head[1] === 68 && head[2] === 51) {
+      const synch = ((head[6] & 127) << 21) | ((head[7] & 127) << 14) | ((head[8] & 127) << 7) | (head[9] & 127);
+      const readLen = Math.min(reader.size, Math.min(10 + synch, 4 * 1024 * 1024));
+      const tagBytes = await reader.read(0, readLen - 1);
+      const parsed = callWasmJson('bb_parse_id3', tagBytes, 32768);
+      if (parsed) {
+        let coverBlob = null;
+        if (parsed.cover && parsed.cover.length > 0 && parsed.cover.offset + parsed.cover.length <= tagBytes.byteLength) {
+          coverBlob = new Blob([tagBytes.slice(parsed.cover.offset, parsed.cover.offset + parsed.cover.length)], {
+            type: parsed.cover.mime || 'image/jpeg',
+          });
+        }
+        return { parsed, coverBlob };
+      }
+    }
+    return {
+      parsed: { format: 'mp3', title: cleanFileName(fileNameHint), author: '', album: '', narrator: '', year: '', duration_ms: 0, cover: null, chapters: [] },
+      coverBlob: null,
+    };
+  }
+
+  // MP4 / M4B: walk top-level atoms via Blood Wasm
+  let pos = 0;
+  let moovOffset = -1;
+  let moovSize = 0;
+  for (let i = 0; i < 24 && pos < reader.size; i++) {
+    const hdrBytes = await reader.read(pos, Math.min(pos + 15, reader.size - 1));
+    if (hdrBytes.byteLength < 8) break;
+    const atom = callWasmJson('bb_parse_atom_header', hdrBytes, 1024) || parseAtomHeaderJsFallback(hdrBytes);
+    if (!atom || atom.size < 8) break;
+    if (atom.type === 'moov') {
+      moovOffset = pos;
+      moovSize = atom.size;
+      break;
+    }
+    pos += atom.size;
+  }
+
+  if (moovOffset >= 0 && moovSize > 0 && moovSize <= 24 * 1024 * 1024) {
+    setToast(`Parsing ${fmtBytes(moovSize)} moov atom in Blood Wasm…`);
+    const moovBytes = await reader.read(moovOffset, moovOffset + moovSize - 1);
+    const parsed = callWasmJson('bb_parse_moov', moovBytes, 131072);
+    if (parsed) {
+      // Fallback: QuickTime `chap` text/sbtl track whose sample strings live in `mdat`
+      if ((!parsed.chapters || parsed.chapters.length === 0) && Array.isArray(parsed.chap_track) && parsed.chap_track.length > 0) {
+        setToast(`Reading ${parsed.chap_track.length} QuickTime chapter titles…`);
+        const chapters = [];
+        for (let i = 0; i < parsed.chap_track.length; i++) {
+          const s = parsed.chap_track[i];
+          if (!s || s.length <= 0 || s.offset + s.length > reader.size) continue;
+          const raw = await reader.read(s.offset, s.offset + s.length - 1);
+          const title = callWasmText('bb_decode_qt_text', raw, Math.max(256, raw.byteLength * 2)) || `Chapter ${i + 1}`;
+          chapters.push({ title: title.trim() || `Chapter ${i + 1}`, start_ms: s.start_ms, end_ms: s.end_ms });
+        }
+        parsed.chapters = chapters;
+      }
+      let coverBlob = null;
+      if (parsed.cover && parsed.cover.length > 0 && parsed.cover.offset + parsed.cover.length <= moovBytes.byteLength) {
+        coverBlob = new Blob([moovBytes.slice(parsed.cover.offset, parsed.cover.offset + parsed.cover.length)], {
+          type: parsed.cover.mime || 'image/jpeg',
+        });
+      }
+      return { parsed, coverBlob };
+    }
+  }
+
+  return {
+    parsed: { format: 'm4b', title: cleanFileName(fileNameHint), author: '', album: '', narrator: '', year: '', duration_ms: 0, cover: null, chapters: [] },
+    coverBlob: null,
+  };
+}
+
+// ---------------- IndexedDB ----------------
+function openDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_BOOKS)) {
+        db.createObjectStore(STORE_BOOKS, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_BOOKMARKS)) {
+        db.createObjectStore(STORE_BOOKMARKS, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function idbAll(storeName) {
+  return new Promise((resolve, reject) => {
+    const tx = state.db.transaction(storeName, 'readonly');
+    const req = tx.objectStore(storeName).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function idbPut(storeName, value) {
+  return new Promise((resolve, reject) => {
+    const tx = state.db.transaction(storeName, 'readwrite');
+    tx.objectStore(storeName).put(value);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function idbDelete(storeName, key) {
+  return new Promise((resolve, reject) => {
+    const tx = state.db.transaction(storeName, 'readwrite');
+    tx.objectStore(storeName).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+// ---------------- OPFS Storage ----------------
+async function opfsSupported() {
+  return Boolean(navigator.storage && navigator.storage.getDirectory);
+}
+
+async function getOpfsFileHandle(name, create = false) {
+  const root = await navigator.storage.getDirectory();
+  return root.getFileHandle(name, { create });
+}
+
+async function saveFileToOpfs(bookId, file) {
+  if (!(await opfsSupported())) return null;
+  const opfsName = `${bookId}.${file.name.toLowerCase().endsWith('.mp3') ? 'mp3' : 'm4b'}`;
+  const fh = await getOpfsFileHandle(opfsName, true);
+  const writable = await fh.createWritable();
+  await writable.write(file);
+  await writable.close();
+  return opfsName;
+}
+
+async function readOpfsFile(opfsName) {
+  if (!(await opfsSupported()) || !opfsName) return null;
+  try {
+    const fh = await getOpfsFileHandle(opfsName, false);
+    return await fh.getFile();
+  } catch {
+    return null;
+  }
+}
+
+async function removeOpfsFile(opfsName) {
+  if (!(await opfsSupported()) || !opfsName) return;
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(opfsName);
+  } catch {}
+}
+
+// ---------------- Resumable URL Download to OPFS ----------------
+async function startResumableDownload(book) {
+  if (!(await opfsSupported())) {
+    setToast('OPFS is not supported in this browser.', 'error');
+    return;
+  }
+  const existing = state.downloads.get(book.id);
+  if (existing && existing.running) {
+    existing.abortController.abort();
+    return;
+  }
+  const abortController = new AbortController();
+  state.downloads.set(book.id, { abortController, running: true });
+  updateOfflineUI(book);
+
+  try {
+    const ext = book.format === 'mp3' ? 'mp3' : 'm4b';
+    const opfsName = book.opfsName || `${book.id}.${ext}`;
+    const fh = await getOpfsFileHandle(opfsName, true);
+    let currentSize = 0;
+    try {
+      const f = await fh.getFile();
+      currentSize = f.size;
+    } catch {}
+
+    const headers = {};
+    if (currentSize > 0) {
+      headers.Range = `bytes=${currentSize}-`;
+      if (book.etag) headers['If-Range'] = book.etag;
+    }
+
+    const res = await fetch(book.url, { headers, signal: abortController.signal });
+    if (res.status === 200 && currentSize > 0) {
+      // Server ignored Range or file changed -> restart cleanly
+      currentSize = 0;
+    } else if (res.status !== 206 && res.status !== 200) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    const cr = res.headers.get('content-range');
+    let totalBytes = book.totalBytes || 0;
+    if (cr) {
+      const m = cr.match(/\/(\d+)$/);
+      if (m) totalBytes = Number(m[1]);
+    } else if (res.status === 200) {
+      const cl = Number(res.headers.get('content-length') || 0);
+      if (cl > 0) totalBytes = cl;
+    }
+
+    const writable = await fh.createWritable({ keepExistingData: currentSize > 0 });
+    if (currentSize > 0) await writable.seek(currentSize);
+
+    const reader = res.body.getReader();
+    let downloaded = currentSize;
+    let lastUi = 0;
+
+    book.opfsName = opfsName;
+    book.totalBytes = totalBytes;
+    book.etag = res.headers.get('etag') || book.etag || '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      await writable.write(value);
+      downloaded += value.byteLength;
+      book.bytesDownloaded = downloaded;
+      const now = performance.now();
+      if (now - lastUi > 180) {
+        lastUi = now;
+        await idbPut(STORE_BOOKS, book);
+        if (state.activeBookId === book.id) updateOfflineUI(book);
+      }
+    }
+
+    await writable.close();
+    book.bytesDownloaded = downloaded;
+    book.offlineReady = true;
+    await idbPut(STORE_BOOKS, book);
+    setToast(`Saved offline (${fmtBytes(downloaded)})`, 'ok');
+    renderLibrary();
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      setToast('Download paused — progress saved, resume anytime.');
+    } else {
+      console.error(err);
+      setToast(`Download failed: ${err.message}`, 'error');
+    }
+  } finally {
+    state.downloads.delete(book.id);
+    if (state.activeBookId === book.id) updateOfflineUI(book);
+  }
+}
+
+// ---------------- Add Local File & URL ----------------
+async function addLocalFile(file) {
+  setToast(`Reading ${file.name}…`);
+  try {
+    const reader = makeFileReader(file);
+    const { parsed, coverBlob } = await parseBookFromReader(reader, file.name);
+    const id = makeId();
+    let opfsName = null;
+    try {
+      opfsName = await saveFileToOpfs(id, file);
+    } catch (e) {
+      console.warn('OPFS save skipped:', e);
+    }
+    const book = {
+      id,
+      source: opfsName ? 'opfs' : 'local',
+      opfsName,
+      fileName: file.name,
+      url: null,
+      etag: '',
+      totalBytes: file.size,
+      bytesDownloaded: file.size,
+      offlineReady: Boolean(opfsName),
+      format: parsed.format || (file.name.toLowerCase().endsWith('.mp3') ? 'mp3' : 'm4b'),
+      title: parsed.title || cleanFileName(file.name),
+      author: parsed.author || '',
+      album: parsed.album || '',
+      narrator: parsed.narrator || '',
+      year: parsed.year || '',
+      durationMs: parsed.duration_ms || 0,
+      chapters: parsed.chapters || [],
+      coverBlob,
+      positionSec: 0,
+      playbackRate: 1,
+      addedAt: Date.now(),
+    };
+    await idbPut(STORE_BOOKS, book);
+    state.books.unshift(book);
+    renderLibrary();
+    await selectBook(book.id, opfsName ? null : file);
+    setToast(`Loaded "${book.title}" · ${book.chapters.length} chapters`, 'ok');
+  } catch (err) {
+    console.error(err);
+    setToast(`Could not open file: ${err.message}`, 'error');
+  }
+}
+
+async function addUrlBook(rawUrl, startDownload = false) {
+  const url = rawUrl.trim();
+  if (!url) return;
+  setToast('Probing URL for Range & CORS support…');
+  try {
+    const probeRes = await fetch(url, { headers: { Range: 'bytes=0-31' } });
+    if (probeRes.status !== 206 && probeRes.status !== 200) {
+      throw new Error(`HTTP ${probeRes.status}`);
+    }
+    const cr = probeRes.headers.get('content-range');
+    let totalBytes = 0;
+    if (cr) {
+      const m = cr.match(/\/(\d+)$/);
+      if (m) totalBytes = Number(m[1]);
+    } else {
+      totalBytes = Number(probeRes.headers.get('content-length') || 0);
+    }
+    const cd = probeRes.headers.get('content-disposition') || '';
+    let fileName = '';
+    const fnMatch = cd.match(/filename\*=UTF-8''([^;]+)|filename="([^"]+)"/i);
+    if (fnMatch) fileName = decodeURIComponent(fnMatch[1] || fnMatch[2] || '');
+    if (!fileName) {
+      const u = new URL(url);
+      fileName = decodeURIComponent(u.pathname.split('/').pop() || 'audiobook.m4b');
+    }
+
+    const supportsRange = probeRes.status === 206 && totalBytes > 0;
+    const etag = probeRes.headers.get('etag') || '';
+
+    let parsed = { format: /\.mp3$/i.test(fileName) ? 'mp3' : 'm4b', title: cleanFileName(fileName), author: '', album: '', narrator: '', year: '', duration_ms: 0, chapters: [] };
+    let coverBlob = null;
+
+    if (supportsRange) {
+      const reader = makeUrlReader(url, totalBytes);
+      const res = await parseBookFromReader(reader, fileName);
+      parsed = res.parsed;
+      coverBlob = res.coverBlob;
+    }
+
+    const book = {
+      id: makeId(),
+      source: 'url',
+      opfsName: null,
+      fileName,
+      url,
+      etag,
+      supportsRange,
+      totalBytes,
+      bytesDownloaded: 0,
+      offlineReady: false,
+      format: parsed.format || 'm4b',
+      title: parsed.title || cleanFileName(fileName),
+      author: parsed.author || '',
+      album: parsed.album || '',
+      narrator: parsed.narrator || '',
+      year: parsed.year || '',
+      durationMs: parsed.duration_ms || 0,
+      chapters: parsed.chapters || [],
+      coverBlob,
+      positionSec: 0,
+      playbackRate: 1,
+      addedAt: Date.now(),
+    };
+
+    await idbPut(STORE_BOOKS, book);
+    state.books.unshift(book);
+    renderLibrary();
+    await selectBook(book.id);
+    setToast(
+      supportsRange
+        ? `Ready! ${book.chapters.length} chapters parsed via HTTP Range`
+        : 'URL loaded for streaming (server did not return 206 Range)',
+      'ok'
+    );
+    if (startDownload && supportsRange) {
+      startResumableDownload(book);
+    }
+  } catch (err) {
+    console.error(err);
+    setToast(`URL probe failed (check CORS / Range support): ${err.message}`, 'error');
+  }
+}
+
+// ---------------- Rendering ----------------
+function getActiveBook() {
+  return state.books.find((b) => b.id === state.activeBookId) || null;
+}
+
+function renderLibrary() {
+  if (state.books.length === 0) {
+    ui.libraryList.innerHTML = `<div class="empty-state">Your library is empty. Open a local M4B/MP3 file or paste a resumable URL.</div>`;
+    return;
+  }
+  ui.libraryList.innerHTML = '';
+  for (const b of state.books) {
+    const item = document.createElement('div');
+    item.className = `book-item${b.id === state.activeBookId ? ' active' : ''}`;
+    const thumb = document.createElement(b.coverBlob ? 'img' : 'div');
+    thumb.className = 'book-thumb';
+    if (b.coverBlob) {
+      const url = URL.createObjectURL(b.coverBlob);
+      thumb.src = url;
+      thumb.alt = b.title;
+      thumb.onload = () => URL.revokeObjectURL(url);
+    } else {
+      thumb.textContent = b.format === 'mp3' ? '🎵' : '🎧';
+    }
+    const meta = document.createElement('div');
+    meta.className = 'book-meta';
+    const totalSec = (b.durationMs || 0) / 1000;
+    const pct = totalSec > 0 ? Math.min(100, Math.round(((b.positionSec || 0) / totalSec) * 100)) : 0;
+    const badgeText = b.offlineReady ? 'OPFS' : b.source === 'url' ? 'URL' : 'LOCAL';
+    const badgeClass = b.offlineReady ? 'badge ok' : b.source === 'url' ? 'badge accent' : 'badge';
+
+    meta.innerHTML = `
+      <div class="book-title"></div>
+      <div class="book-sub"></div>
+      <div class="badge-row">
+        <span class="${badgeClass}">${badgeText}</span>
+        <div class="mini-progress"><span style="width:${pct}%"></span></div>
+      </div>
+    `;
+    meta.querySelector('.book-title').textContent = b.title;
+    meta.querySelector('.book-sub').textContent = b.author || `${b.chapters.length} chapters`;
+
+    item.append(thumb, meta);
+    item.addEventListener('click', () => {
+      selectBook(b.id);
+      ui.leftPane.classList.remove('open');
+    });
+    ui.libraryList.append(item);
+  }
+  renderLibraryGrid();
+}
+
+function getBookProgressPct(b) {
+  const totalSec = (b.durationMs || 0) / 1000;
+  return totalSec > 0 ? Math.min(100, Math.round(((b.positionSec || 0) / totalSec) * 100)) : 0;
+}
+
+function renderLibraryGrid() {
+  if (!ui.libraryGrid) return;
+  const q = (ui.gridSearch?.value || '').trim().toLowerCase();
+  const filter = state.gridFilter || 'all';
+  const sort = ui.gridSort?.value || 'recent';
+
+  let list = state.books.filter((b) => {
+    if (filter === 'opfs' && !b.offlineReady) return false;
+    if (filter === 'url' && b.source !== 'url') return false;
+    if (filter === 'local' && b.source !== 'local') return false;
+    if (q) {
+      const hay = `${b.title || ''} ${b.author || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (sort === 'title') {
+    list = list.slice().sort((a, b) => (a.title || '').localeCompare(b.title || ''));
+  } else if (sort === 'progress') {
+    list = list.slice().sort((a, b) => getBookProgressPct(b) - getBookProgressPct(a));
+  } else {
+    list = list.slice().sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+  }
+
+  ui.libraryCount.textContent = `${state.books.length} ${state.books.length === 1 ? 'book' : 'books'}`;
+  ui.libraryGrid.innerHTML = '';
+
+  if (list.length === 0) {
+    ui.libraryGrid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">No matching books found.</div>`;
+    return;
+  }
+
+  for (const b of list) {
+    const card = document.createElement('div');
+    card.className = `grid-card${b.id === state.activeBookId ? ' active' : ''}`;
+
+    const cover = document.createElement('div');
+    cover.className = 'grid-cover';
+    if (b.coverBlob) {
+      const img = document.createElement('img');
+      const url = URL.createObjectURL(b.coverBlob);
+      img.src = url;
+      img.alt = b.title;
+      img.onload = () => URL.revokeObjectURL(url);
+      cover.append(img);
+    } else {
+      cover.textContent = b.format === 'mp3' ? '🎵' : '🎧';
+    }
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'grid-del';
+    delBtn.title = 'Remove from library';
+    delBtn.textContent = '✕';
+    delBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      await deleteBook(b.id);
+    });
+
+    const title = document.createElement('div');
+    title.className = 'grid-title';
+    title.textContent = b.title;
+
+    const author = document.createElement('div');
+    author.className = 'grid-author';
+    author.textContent = b.author || `${(b.chapters || []).length} chapters`;
+
+    const pct = getBookProgressPct(b);
+    const bar = document.createElement('div');
+    bar.className = 'mini-progress';
+    bar.innerHTML = `<span style="width:${pct}%"></span>`;
+
+    const foot = document.createElement('div');
+    foot.className = 'grid-foot';
+    const badgeText = b.offlineReady ? 'OPFS' : b.source === 'url' ? 'URL' : 'LOCAL';
+    const badgeClass = b.offlineReady ? 'badge ok' : b.source === 'url' ? 'badge accent' : 'badge';
+    foot.innerHTML = `<span class="${badgeClass}">${badgeText}</span><span style="font-family:var(--mono);font-size:0.74rem;color:var(--text-dim);">${pct}%</span>`;
+
+    card.append(cover, delBtn, title, author, bar, foot);
+    card.addEventListener('click', () => {
+      selectBook(b.id);
+      ui.libraryOverlay.classList.add('hidden');
+    });
+    ui.libraryGrid.append(card);
+  }
+}
+
+async function deleteBook(bookId) {
+  const book = state.books.find((b) => b.id === bookId);
+  if (!book) return;
+  if (book.opfsName) await removeOpfsFile(book.opfsName);
+  await idbDelete(STORE_BOOKS, bookId);
+  for (const bm of state.bookmarks.filter((x) => x.bookId === bookId)) {
+    await idbDelete(STORE_BOOKMARKS, bm.id);
+  }
+  state.bookmarks = state.bookmarks.filter((x) => x.bookId !== bookId);
+  state.books = state.books.filter((x) => x.id !== bookId);
+  if (state.activeBookId === bookId) {
+    state.activeBookId = null;
+    ui.audio.pause();
+    ui.audio.removeAttribute('src');
+    ui.nowTitle.textContent = 'Ready to listen';
+    ui.nowAuthor.textContent = 'Drop a local .m4b / .mp3 file or add a Range-capable URL';
+    ui.nowChapter.textContent = '';
+    ui.coverFrame.innerHTML = `<div class="cover-placeholder">🎧</div>`;
+    renderChapters();
+    renderBookmarks();
+    updateOfflineUI(null);
+  }
+  renderLibrary();
+  setToast(`Removed "${book.title}".`);
+}
+
+function applySpeed(rawRate, save = true) {
+  const clamped = Math.max(0.5, Math.min(4.0, Math.round(Number(rawRate || 1) * 20) / 20));
+  ui.audio.playbackRate = clamped;
+  ui.audio.preservesPitch = true;
+  const label = `${clamped.toFixed(2)}×`;
+  ui.speedBtn.textContent = label;
+  ui.speedSlider.value = String(clamped);
+  ui.speedInput.value = clamped.toFixed(2);
+  document.querySelectorAll('.speed-preset').forEach((btn) => {
+    btn.classList.toggle('active', Math.abs(Number(btn.dataset.speed) - clamped) < 0.001);
+  });
+  if (save) {
+    const book = getActiveBook();
+    if (book) {
+      book.playbackRate = clamped;
+      idbPut(STORE_BOOKS, book);
+    }
+  }
+}
+
+function renderChapters() {
+  const book = getActiveBook();
+  if (!book || !book.chapters || book.chapters.length === 0) {
+    ui.chapterList.innerHTML = `<div class="empty-state">No embedded chapters found for this book.</div>`;
+    return;
+  }
+  const q = ui.chapterSearch.value.trim().toLowerCase();
+  ui.chapterList.innerHTML = '';
+  book.chapters.forEach((ch, idx) => {
+    if (q && !ch.title.toLowerCase().includes(q)) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `chapter-item${idx === state.activeChapterIdx ? ' active' : ''}`;
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'ch-title';
+    titleSpan.textContent = ch.title || `Chapter ${idx + 1}`;
+    const timeSpan = document.createElement('span');
+    timeSpan.className = 'ch-time';
+    timeSpan.textContent = fmtTime(ch.start_ms / 1000);
+    btn.append(titleSpan, timeSpan);
+    btn.addEventListener('click', () => {
+      ui.audio.currentTime = ch.start_ms / 1000;
+      ui.audio.play().catch(() => {});
+      ui.rightPane.classList.remove('open');
+    });
+    ui.chapterList.append(btn);
+  });
+}
+
+function renderBookmarks() {
+  const book = getActiveBook();
+  const list = book ? state.bookmarks.filter((bm) => bm.bookId === book.id).sort((a, b) => a.timeSec - b.timeSec) : [];
+  if (list.length === 0) {
+    ui.bookmarkList.innerHTML = `<div class="empty-state">No bookmarks for this book yet.</div>`;
+    return;
+  }
+  ui.bookmarkList.innerHTML = '';
+  for (const bm of list) {
+    const card = document.createElement('div');
+    card.className = 'bookmark-card';
+    const head = document.createElement('div');
+    head.className = 'bookmark-head';
+    const jump = document.createElement('button');
+    jump.type = 'button';
+    jump.className = 'btn btn-sm btn-ghost';
+    jump.style.padding = '2px 6px';
+    jump.textContent = `⏱ ${fmtTime(bm.timeSec)}${bm.chapterTitle ? ` · ${bm.chapterTitle}` : ''}`;
+    jump.addEventListener('click', () => {
+      ui.audio.currentTime = bm.timeSec;
+      ui.audio.play().catch(() => {});
+    });
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'btn btn-sm btn-ghost';
+    del.style.padding = '2px 6px';
+    del.textContent = '✕';
+    del.addEventListener('click', async () => {
+      await idbDelete(STORE_BOOKMARKS, bm.id);
+      state.bookmarks = state.bookmarks.filter((x) => x.id !== bm.id);
+      renderBookmarks();
+    });
+    head.append(jump, del);
+    const note = document.createElement('div');
+    note.className = 'bookmark-note';
+    note.textContent = bm.note || '(no note)';
+    card.append(head, note);
+    ui.bookmarkList.append(card);
+  }
+}
+
+function updateOfflineUI(book) {
+  if (!book || book.source !== 'url') {
+    ui.offlineBox.classList.add('hidden');
+    return;
+  }
+  ui.offlineBox.classList.remove('hidden');
+  const dl = state.downloads.get(book.id);
+  const done = book.bytesDownloaded || 0;
+  const total = book.totalBytes || 0;
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  ui.offlineBar.style.width = `${book.offlineReady ? 100 : pct}%`;
+
+  if (book.offlineReady) {
+    ui.offlineLabel.textContent = `Saved offline in OPFS (${fmtBytes(done)})`;
+    ui.dlToggleBtn.classList.add('hidden');
+    ui.dlDeleteBtn.classList.remove('hidden');
+  } else if (dl && dl.running) {
+    ui.offlineLabel.textContent = `Downloading… ${fmtBytes(done)} / ${fmtBytes(total)} (${pct}%)`;
+    ui.dlToggleBtn.classList.remove('hidden');
+    ui.dlToggleBtn.textContent = 'Pause';
+    ui.dlDeleteBtn.classList.add('hidden');
+  } else if (done > 0) {
+    ui.offlineLabel.textContent = `Paused at ${fmtBytes(done)} / ${fmtBytes(total)} (${pct}%)`;
+    ui.dlToggleBtn.classList.remove('hidden');
+    ui.dlToggleBtn.textContent = 'Resume';
+    ui.dlDeleteBtn.classList.remove('hidden');
+  } else {
+    ui.offlineLabel.textContent = total > 0 ? `Streaming (${fmtBytes(total)}) · not cached` : 'Streaming from URL';
+    ui.dlToggleBtn.classList.remove('hidden');
+    ui.dlToggleBtn.textContent = 'Save Offline';
+    ui.dlDeleteBtn.classList.add('hidden');
+  }
+}
+
+function updateMediaSession(book) {
+  if (!('mediaSession' in navigator) || !book) return;
+  const ch = book.chapters[state.activeChapterIdx];
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: book.title,
+    artist: book.author || 'TheBloodBook',
+    album: ch ? ch.title : (book.album || ''),
+    artwork: state.activeCoverUrl ? [{ src: state.activeCoverUrl, type: book.coverBlob?.type || 'image/jpeg' }] : [],
+  });
+}
+
+async function selectBook(bookId, transientFile = null) {
+  const book = state.books.find((b) => b.id === bookId);
+  if (!book) return;
+  state.activeBookId = bookId;
+  state.activeChapterIdx = -1;
+
+  if (state.activeObjectUrl) {
+    URL.revokeObjectURL(state.activeObjectUrl);
+    state.activeObjectUrl = null;
+  }
+  if (state.activeCoverUrl) {
+    URL.revokeObjectURL(state.activeCoverUrl);
+    state.activeCoverUrl = null;
+  }
+
+  ui.nowTitle.textContent = book.title;
+  ui.nowAuthor.textContent = book.author || book.year || book.format.toUpperCase();
+  ui.nowChapter.textContent = '';
+
+  if (book.coverBlob) {
+    state.activeCoverUrl = URL.createObjectURL(book.coverBlob);
+    ui.coverFrame.innerHTML = '';
+    const img = document.createElement('img');
+    img.src = state.activeCoverUrl;
+    img.alt = book.title;
+    ui.coverFrame.append(img);
+  } else {
+    ui.coverFrame.innerHTML = `<div class="cover-placeholder">${book.format === 'mp3' ? '🎵' : '🎧'}</div>`;
+  }
+
+  // Pick best playable source: OPFS -> transient local File -> remote URL
+  let src = null;
+  if (book.offlineReady && book.opfsName) {
+    const file = await readOpfsFile(book.opfsName);
+    if (file) {
+      state.activeObjectUrl = URL.createObjectURL(file);
+      src = state.activeObjectUrl;
+    }
+  }
+  if (!src && transientFile) {
+    state.activeObjectUrl = URL.createObjectURL(transientFile);
+    src = state.activeObjectUrl;
+  }
+  if (!src && book.url) {
+    src = book.url;
+  }
+
+  if (src) {
+    ui.audio.src = src;
+    applySpeed(book.playbackRate || 1, false);
+    ui.audio.addEventListener('loadedmetadata', () => {
+      if (!book.durationMs && Number.isFinite(ui.audio.duration)) {
+        book.durationMs = Math.round(ui.audio.duration * 1000);
+        idbPut(STORE_BOOKS, book);
+      }
+      if (book.positionSec > 0 && book.positionSec < ui.audio.duration) {
+        ui.audio.currentTime = book.positionSec;
+      }
+      syncProgressUI();
+    }, { once: true });
+  } else {
+    ui.audio.removeAttribute('src');
+    setToast('This local book was not cached in OPFS. Re-open the file to resume.', 'error');
+  }
+
+  updateOfflineUI(book);
+  renderLibrary();
+  renderChapters();
+  renderBookmarks();
+  updateMediaSession(book);
+}
+
+function findChapterIndex(chapters, ms) {
+  if (!chapters || chapters.length === 0) return -1;
+  let idx = 0;
+  for (let i = 0; i < chapters.length; i++) {
+    if (ms >= chapters[i].start_ms) idx = i;
+    else break;
+  }
+  return idx;
+}
+
+function syncProgressUI() {
+  const book = getActiveBook();
+  if (!book) return;
+  const cur = ui.audio.currentTime || 0;
+  const dur = Number.isFinite(ui.audio.duration) && ui.audio.duration > 0 ? ui.audio.duration : (book.durationMs || 0) / 1000;
+
+  if (!state.isSeekingBook) {
+    ui.bookScrubber.value = dur > 0 ? String(Math.round((cur / dur) * 1000)) : '0';
+  }
+  ui.bookElapsed.textContent = fmtTime(cur);
+  ui.bookTotal.textContent = fmtTime(dur);
+  ui.bookPct.textContent = dur > 0 ? `${Math.round((cur / dur) * 100)}%` : '0%';
+
+  // Chapter tracking
+  if (book.chapters && book.chapters.length > 0) {
+    const idx = findChapterIndex(book.chapters, cur * 1000);
+    if (idx !== state.activeChapterIdx) {
+      if (state.sleepEndOfChapter && state.activeChapterIdx !== -1 && idx > state.activeChapterIdx) {
+        ui.audio.pause();
+        state.sleepEndOfChapter = false;
+        ui.sleepSelect.value = '0';
+        setToast('Sleep timer paused at end of chapter.');
+      }
+      state.activeChapterIdx = idx;
+      renderChapters();
+      updateMediaSession(book);
+    }
+    const ch = book.chapters[idx];
+    const chStart = ch.start_ms / 1000;
+    const chEnd = ch.end_ms > ch.start_ms ? ch.end_ms / 1000 : dur;
+    const chDur = Math.max(0.1, chEnd - chStart);
+    const chPos = Math.max(0, Math.min(chDur, cur - chStart));
+    ui.chScrubGroup.classList.remove('hidden');
+    ui.nowChapter.textContent = ch.title;
+    ui.chLabel.textContent = `Ch. ${idx + 1} / ${book.chapters.length}`;
+    ui.chElapsed.textContent = fmtTime(chPos);
+    ui.chRemaining.textContent = `-${fmtTime(chDur - chPos)}`;
+    if (!state.isSeekingChapter) {
+      ui.chScrubber.value = String(Math.round((chPos / chDur) * 1000));
+    }
+  } else {
+    ui.chScrubGroup.classList.add('hidden');
+    ui.nowChapter.textContent = '';
+  }
+}
+
+// ---------------- Event Wiring ----------------
+ui.pickFileBtn.addEventListener('click', () => ui.fileInput.click());
+ui.fileInput.addEventListener('change', async () => {
+  for (const f of ui.fileInput.files || []) {
+    await addLocalFile(f);
+  }
+  ui.fileInput.value = '';
+});
+
+ui.dropZone.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  ui.dropZone.classList.add('drag-over');
+});
+ui.dropZone.addEventListener('dragleave', () => ui.dropZone.classList.remove('drag-over'));
+ui.dropZone.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  ui.dropZone.classList.remove('drag-over');
+  for (const f of e.dataTransfer?.files || []) {
+    await addLocalFile(f);
+  }
+});
+
+ui.toggleUrlBtn.addEventListener('click', () => ui.urlForm.classList.toggle('hidden'));
+ui.urlForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  await addUrlBook(ui.urlInput.value, ui.saveOfflineToggle.checked);
+  ui.urlInput.value = '';
+  ui.urlForm.classList.add('hidden');
+});
+
+ui.playBtn.addEventListener('click', () => {
+  if (!ui.audio.src) return;
+  if (ui.audio.paused) ui.audio.play().catch((err) => setToast(err.message, 'error'));
+  else ui.audio.pause();
+});
+ui.audio.addEventListener('play', () => { ui.playBtn.textContent = '❚❚'; });
+ui.audio.addEventListener('pause', () => { ui.playBtn.textContent = '▶'; persistPosition(true); });
+ui.audio.addEventListener('timeupdate', () => {
+  syncProgressUI();
+  if (state.sleepTimerEnd && Date.now() >= state.sleepTimerEnd) {
+    ui.audio.pause();
+    state.sleepTimerEnd = null;
+    ui.sleepSelect.value = '0';
+    setToast('Sleep timer finished.');
+  }
+  persistPosition(false);
+});
+
+async function persistPosition(force) {
+  const book = getActiveBook();
+  if (!book) return;
+  const now = performance.now();
+  if (!force && now - state.lastSaveAt < 3000) return;
+  state.lastSaveAt = now;
+  book.positionSec = ui.audio.currentTime || 0;
+  await idbPut(STORE_BOOKS, book);
+}
+
+ui.back15Btn.addEventListener('click', () => { ui.audio.currentTime = Math.max(0, (ui.audio.currentTime || 0) - 15); });
+ui.fwd30Btn.addEventListener('click', () => { ui.audio.currentTime = (ui.audio.currentTime || 0) + 30; });
+
+ui.prevChBtn.addEventListener('click', () => {
+  const book = getActiveBook();
+  if (!book || !book.chapters.length) return;
+  const target = Math.max(0, state.activeChapterIdx - 1);
+  ui.audio.currentTime = book.chapters[target].start_ms / 1000;
+});
+ui.nextChBtn.addEventListener('click', () => {
+  const book = getActiveBook();
+  if (!book || !book.chapters.length) return;
+  const target = Math.min(book.chapters.length - 1, state.activeChapterIdx + 1);
+  ui.audio.currentTime = book.chapters[target].start_ms / 1000;
+});
+
+ui.bookScrubber.addEventListener('input', () => { state.isSeekingBook = true; });
+ui.bookScrubber.addEventListener('change', () => {
+  const dur = ui.audio.duration || 0;
+  if (dur > 0) ui.audio.currentTime = (Number(ui.bookScrubber.value) / 1000) * dur;
+  state.isSeekingBook = false;
+});
+
+ui.chScrubber.addEventListener('input', () => { state.isSeekingChapter = true; });
+ui.chScrubber.addEventListener('change', () => {
+  const book = getActiveBook();
+  if (book && book.chapters[state.activeChapterIdx]) {
+    const ch = book.chapters[state.activeChapterIdx];
+    const start = ch.start_ms / 1000;
+    const end = ch.end_ms > ch.start_ms ? ch.end_ms / 1000 : (ui.audio.duration || start);
+    ui.audio.currentTime = start + (Number(ui.chScrubber.value) / 1000) * Math.max(0, end - start);
+  }
+  state.isSeekingChapter = false;
+});
+
+// Custom speed selector popover (0.50x - 4.00x, step 0.05x)
+ui.speedBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  ui.speedPopover.classList.toggle('hidden');
+});
+ui.speedPopover.addEventListener('click', (e) => e.stopPropagation());
+document.addEventListener('click', () => ui.speedPopover.classList.add('hidden'));
+ui.speedSlider.addEventListener('input', () => applySpeed(ui.speedSlider.value, true));
+ui.speedInput.addEventListener('change', () => applySpeed(ui.speedInput.value, true));
+ui.speedMinusBtn.addEventListener('click', () => applySpeed(Number(ui.speedSlider.value) - 0.05, true));
+ui.speedPlusBtn.addEventListener('click', () => applySpeed(Number(ui.speedSlider.value) + 0.05, true));
+document.querySelectorAll('.speed-preset').forEach((btn) => {
+  btn.addEventListener('click', () => applySpeed(btn.dataset.speed, true));
+});
+
+// Library grid overlay controls
+ui.openGridBtn.addEventListener('click', () => {
+  renderLibraryGrid();
+  ui.libraryOverlay.classList.remove('hidden');
+});
+ui.closeGridBtn.addEventListener('click', () => ui.libraryOverlay.classList.add('hidden'));
+ui.gridAddFileBtn.addEventListener('click', () => ui.fileInput.click());
+ui.gridSearch.addEventListener('input', renderLibraryGrid);
+ui.gridSort.addEventListener('change', renderLibraryGrid);
+ui.gridFilters.querySelectorAll('.pill-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.gridFilter = btn.dataset.filter || 'all';
+    ui.gridFilters.querySelectorAll('.pill-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    renderLibraryGrid();
+  });
+});
+
+ui.sleepSelect.addEventListener('change', () => {
+  const v = ui.sleepSelect.value;
+  state.sleepTimerEnd = null;
+  state.sleepEndOfChapter = false;
+  if (v === 'chapter') {
+    state.sleepEndOfChapter = true;
+    setToast('Will pause at end of current chapter.');
+  } else if (Number(v) > 0) {
+    state.sleepTimerEnd = Date.now() + Number(v) * 1000;
+    setToast(`Sleep timer set for ${Math.round(Number(v) / 60)} min.`);
+  }
+});
+
+ui.volumeRange.addEventListener('input', () => {
+  ui.audio.volume = Number(ui.volumeRange.value);
+});
+
+ui.dlToggleBtn.addEventListener('click', () => {
+  const book = getActiveBook();
+  if (book) startResumableDownload(book);
+});
+ui.dlDeleteBtn.addEventListener('click', async () => {
+  const book = getActiveBook();
+  if (!book || !book.opfsName) return;
+  await removeOpfsFile(book.opfsName);
+  book.opfsName = null;
+  book.bytesDownloaded = 0;
+  book.offlineReady = false;
+  await idbPut(STORE_BOOKS, book);
+  updateOfflineUI(book);
+  renderLibrary();
+  setToast('Offline cache removed.');
+});
+
+ui.tabChapters.addEventListener('click', () => {
+  ui.tabChapters.classList.add('active');
+  ui.tabBookmarks.classList.remove('active');
+  ui.chaptersPanel.classList.remove('hidden');
+  ui.bookmarksPanel.classList.add('hidden');
+});
+ui.tabBookmarks.addEventListener('click', () => {
+  ui.tabBookmarks.classList.add('active');
+  ui.tabChapters.classList.remove('active');
+  ui.bookmarksPanel.classList.remove('hidden');
+  ui.chaptersPanel.classList.add('hidden');
+});
+ui.chapterSearch.addEventListener('input', renderChapters);
+
+ui.bookmarkForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const book = getActiveBook();
+  if (!book) return;
+  const ch = book.chapters[state.activeChapterIdx];
+  const bm = {
+    id: makeId(),
+    bookId: book.id,
+    timeSec: ui.audio.currentTime || 0,
+    chapterTitle: ch ? ch.title : '',
+    note: ui.bookmarkNote.value.trim(),
+    createdAt: Date.now(),
+  };
+  await idbPut(STORE_BOOKMARKS, bm);
+  state.bookmarks.push(bm);
+  ui.bookmarkNote.value = '';
+  renderBookmarks();
+  setToast('Bookmark saved.', 'ok');
+});
+
+ui.exportStateBtn.addEventListener('click', () => {
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    books: state.books.map(({ coverBlob, ...rest }) => rest),
+    bookmarks: state.bookmarks,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'thebloodbook-backup.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+
+ui.importStateBtn.addEventListener('click', () => ui.importInput.click());
+ui.importInput.addEventListener('change', async () => {
+  const file = ui.importInput.files?.[0];
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    for (const bm of data.bookmarks || []) {
+      await idbPut(STORE_BOOKMARKS, bm);
+    }
+    for (const b of data.books || []) {
+      const existing = state.books.find((x) => x.id === b.id);
+      if (existing) {
+        existing.positionSec = Math.max(existing.positionSec || 0, b.positionSec || 0);
+        await idbPut(STORE_BOOKS, existing);
+      } else {
+        await idbPut(STORE_BOOKS, { ...b, coverBlob: null });
+      }
+    }
+    state.books = (await idbAll(STORE_BOOKS)).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+    state.bookmarks = await idbAll(STORE_BOOKMARKS);
+    renderLibrary();
+    renderBookmarks();
+    setToast('Backup imported.', 'ok');
+  } catch (err) {
+    setToast(`Import failed: ${err.message}`, 'error');
+  }
+  ui.importInput.value = '';
+});
+
+// Mobile drawers
+ui.openLeftBtn.addEventListener('click', () => ui.leftPane.classList.add('open'));
+ui.closeLeftBtn.addEventListener('click', () => ui.leftPane.classList.remove('open'));
+ui.openRightBtn.addEventListener('click', () => ui.rightPane.classList.add('open'));
+ui.closeRightBtn.addEventListener('click', () => ui.rightPane.classList.remove('open'));
+
+// Keyboard shortcuts
+window.addEventListener('keydown', (e) => {
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+  if (e.code === 'Space') { e.preventDefault(); ui.playBtn.click(); }
+  else if (e.code === 'ArrowLeft') ui.back15Btn.click();
+  else if (e.code === 'ArrowRight') ui.fwd30Btn.click();
+  else if (e.key === '[') ui.prevChBtn.click();
+  else if (e.key === ']') ui.nextChBtn.click();
+});
+
+// Media Session controls
+if ('mediaSession' in navigator) {
+  navigator.mediaSession.setActionHandler('play', () => ui.audio.play());
+  navigator.mediaSession.setActionHandler('pause', () => ui.audio.pause());
+  navigator.mediaSession.setActionHandler('seekbackward', () => ui.back15Btn.click());
+  navigator.mediaSession.setActionHandler('seekforward', () => ui.fwd30Btn.click());
+  navigator.mediaSession.setActionHandler('previoustrack', () => ui.prevChBtn.click());
+  navigator.mediaSession.setActionHandler('nexttrack', () => ui.nextChBtn.click());
+}
+
+// PWA install & Service Worker
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  state.deferredInstall = e;
+  ui.installBtn.classList.remove('hidden');
+});
+ui.installBtn.addEventListener('click', async () => {
+  if (!state.deferredInstall) return;
+  state.deferredInstall.prompt();
+  await state.deferredInstall.userChoice;
+  state.deferredInstall = null;
+  ui.installBtn.classList.add('hidden');
+});
+
+// ---------------- Boot ----------------
+(async function init() {
+  state.db = await openDb();
+  state.books = (await idbAll(STORE_BOOKS)).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+  state.bookmarks = await idbAll(STORE_BOOKMARKS);
+  await loadWasm();
+  renderLibrary();
+  if (state.books.length > 0) {
+    await selectBook(state.books[0].id);
+  }
+  const params = new URLSearchParams(window.location.search);
+  const qUrl = params.get('url');
+  if (qUrl) {
+    await addUrlBook(qUrl, false);
+  }
+})();

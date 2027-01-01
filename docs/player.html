@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TheBloodBook Player</title>
+  <meta name="description" content="Play local M4B/MP3 audiobooks or resumable URLs privately in your browser with Blood WebAssembly.">
+  <meta name="theme-color" content="#0d0f14">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar: Library -->
+    <aside id="leftPane" class="pane">
+      <div class="pane-header">
+        <a class="brand" href="./index.html">
+          <img src="./icon.svg" alt="TheBloodBook">
+          <span>TheBloodBook</span>
+        </a>
+        <button id="closeLeftBtn" class="btn btn-sm btn-ghost mobile-toggles" type="button" aria-label="Close library">✕</button>
+      </div>
+      <div class="pane-body">
+        <div id="dropZone" class="add-box">
+          <div style="font-size:0.86rem;font-weight:600;">Add Audiobook</div>
+          <div style="font-size:0.76rem;color:var(--text-dim);margin-top:2px;">Drop <code>.m4b</code> or <code>.mp3</code> — never uploaded</div>
+          <div class="add-actions">
+            <button id="pickFileBtn" class="btn btn-sm btn-primary" type="button">Open File</button>
+            <button id="toggleUrlBtn" class="btn btn-sm" type="button">From URL</button>
+          </div>
+          <input id="fileInput" type="file" accept=".m4b,.mp3,.m4a,.mp4,audio/*" multiple hidden>
+
+          <form id="urlForm" class="url-form hidden">
+            <input id="urlInput" class="input" type="url" placeholder="https://.../book.m4b" required>
+            <div style="display:flex;gap:8px;align-items:center;font-size:0.76rem;color:var(--text-dim);">
+              <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+                <input id="saveOfflineToggle" type="checkbox">
+                <span>Save to OPFS after adding</span>
+              </label>
+            </div>
+            <button class="btn btn-sm btn-primary" type="submit">Load Resumable URL</button>
+          </form>
+        </div>
+
+        <div id="libraryList" class="library-list">
+          <div class="empty-state">Your library is empty. Open a local M4B/MP3 file or paste a resumable URL.</div>
+        </div>
+      </div>
+      <div class="pane-header" style="border-top:1px solid var(--border);border-bottom:0;padding:10px 14px;">
+        <button id="exportStateBtn" class="btn btn-sm" type="button" style="flex:1;">Export JSON</button>
+        <button id="importStateBtn" class="btn btn-sm" type="button" style="flex:1;">Import JSON</button>
+        <input id="importInput" type="file" accept="application/json,.json" hidden>
+      </div>
+    </aside>
+
+    <!-- Center Stage: Player -->
+    <main class="stage">
+      <div class="stage-top">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <div class="mobile-toggles">
+            <button id="openLeftBtn" class="btn btn-sm" type="button">Library</button>
+            <button id="openRightBtn" class="btn btn-sm" type="button">Chapters</button>
+          </div>
+          <button id="openGridBtn" class="btn btn-sm" type="button" title="Open full library grid">Grid View</button>
+        </div>
+        <span id="wasmStatus" class="wasm-status">loading bloodbook.wasm…</span>
+        <button id="installBtn" class="btn btn-sm hidden" type="button">Install App</button>
+      </div>
+
+      <section class="player-center">
+        <div id="coverFrame" class="cover-frame">
+          <div class="cover-placeholder">🎧</div>
+        </div>
+
+        <h1 id="nowTitle" class="now-title">Ready to listen</h1>
+        <p id="nowAuthor" class="now-author">Drop a local .m4b / .mp3 file or add a Range-capable URL</p>
+        <p id="nowChapter" class="now-chapter"></p>
+
+        <!-- Chapter-relative scrubber (shown when chapters exist) -->
+        <div id="chapterScrubGroup" class="scrubber-group hidden">
+          <div class="scrubber-labels">
+            <span id="chElapsed">00:00</span>
+            <span id="chLabel">Chapter</span>
+            <span id="chRemaining">-00:00</span>
+          </div>
+          <input id="chScrubber" class="range" type="range" min="0" max="1000" value="0" aria-label="Chapter progress">
+        </div>
+
+        <!-- Book-wide scrubber -->
+        <div class="scrubber-group">
+          <div class="scrubber-labels">
+            <span id="bookElapsed">00:00</span>
+            <span id="bookPct">0%</span>
+            <span id="bookTotal">00:00</span>
+          </div>
+          <input id="bookScrubber" class="range" type="range" min="0" max="1000" value="0" aria-label="Book progress">
+        </div>
+
+        <div class="transport">
+          <button id="prevChBtn" class="btn btn-icon" type="button" title="Previous chapter ([)">⏮</button>
+          <button id="back15Btn" class="btn btn-icon" type="button" title="Back 15s (←)">-15</button>
+          <button id="playBtn" class="btn btn-primary btn-play" type="button" title="Play / Pause (Space)">▶</button>
+          <button id="fwd30Btn" class="btn btn-icon" type="button" title="Forward 30s (→)">+30</button>
+          <button id="nextChBtn" class="btn btn-icon" type="button" title="Next chapter (])">⏭</button>
+        </div>
+
+        <div class="controls-row">
+          <div class="speed-control">
+            <button id="speedBtn" class="btn btn-sm" type="button" title="Playback speed">1.00×</button>
+            <div id="speedPopover" class="speed-popover hidden" role="dialog" aria-label="Custom playback speed">
+              <div class="speed-top">
+                <button id="speedMinusBtn" class="btn btn-sm" type="button" title="Slower by 0.05×">−</button>
+                <input id="speedInput" class="input speed-num" type="number" min="0.5" max="4" step="0.05" value="1.00" aria-label="Custom speed multiplier">
+                <button id="speedPlusBtn" class="btn btn-sm" type="button" title="Faster by 0.05×">+</button>
+              </div>
+              <input id="speedSlider" class="range" type="range" min="0.5" max="4" step="0.05" value="1" aria-label="Speed slider">
+              <div class="speed-presets">
+                <button type="button" class="speed-preset" data-speed="0.75">0.75×</button>
+                <button type="button" class="speed-preset" data-speed="1">1.0×</button>
+                <button type="button" class="speed-preset" data-speed="1.15">1.15×</button>
+                <button type="button" class="speed-preset" data-speed="1.25">1.25×</button>
+                <button type="button" class="speed-preset" data-speed="1.5">1.5×</button>
+                <button type="button" class="speed-preset" data-speed="1.75">1.75×</button>
+                <button type="button" class="speed-preset" data-speed="2">2.0×</button>
+                <button type="button" class="speed-preset" data-speed="2.5">2.5×</button>
+              </div>
+            </div>
+          </div>
+          <label>
+            <span>Sleep</span>
+            <select id="sleepSelect" class="select">
+              <option value="0" selected>Off</option>
+              <option value="900">15m</option>
+              <option value="1800">30m</option>
+              <option value="2700">45m</option>
+              <option value="3600">60m</option>
+              <option value="chapter">End of ch.</option>
+            </select>
+          </label>
+          <label class="vol-wrap">
+            <span>🔊</span>
+            <input id="volumeRange" class="range" type="range" min="0" max="1" step="0.02" value="1" aria-label="Volume">
+          </label>
+        </div>
+
+        <!-- Resumable OPFS Download Bar (for URL books) -->
+        <div id="offlineBox" class="offline-box hidden">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <span id="offlineLabel" style="color:var(--text-dim);">Not saved offline</span>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button id="dlToggleBtn" class="btn btn-sm btn-primary" type="button">Save Offline</button>
+            <button id="dlDeleteBtn" class="btn btn-sm btn-ghost hidden" type="button">Remove Cache</button>
+          </div>
+          <div class="offline-progress"><span id="offlineBar"></span></div>
+        </div>
+
+        <div id="statusToast" class="status-toast"></div>
+      </section>
+
+      <audio id="audio" preload="metadata" playsinline></audio>
+    </main>
+
+    <!-- Right Sidebar: Chapters & Bookmarks -->
+    <aside id="rightPane" class="pane pane-right">
+      <div class="pane-header">
+        <div class="tabs">
+          <button id="tabChapters" class="tab-btn active" type="button">Chapters</button>
+          <button id="tabBookmarks" class="tab-btn" type="button">Bookmarks</button>
+        </div>
+        <button id="closeRightBtn" class="btn btn-sm btn-ghost mobile-toggles" type="button" aria-label="Close panel">✕</button>
+      </div>
+
+      <div id="chaptersPanel" class="pane-body">
+        <input id="chapterSearch" class="input" type="search" placeholder="Filter chapters…" style="margin-bottom:10px;">
+        <div id="chapterList" class="chapter-list">
+          <div class="empty-state">No embedded chapters loaded yet.</div>
+        </div>
+      </div>
+
+      <div id="bookmarksPanel" class="pane-body hidden">
+        <form id="bookmarkForm" style="display:grid;gap:8px;margin-bottom:12px;">
+          <textarea id="bookmarkNote" class="textarea" placeholder="Add a note at the current timestamp…"></textarea>
+          <button class="btn btn-sm btn-primary" type="submit">+ Save Bookmark Here</button>
+        </form>
+        <div id="bookmarkList" class="bookmark-list">
+          <div class="empty-state">No bookmarks for this book yet.</div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Full-Screen Library Grid View -->
+  <section id="libraryOverlay" class="library-overlay hidden" role="dialog" aria-label="Library grid view">
+    <div class="library-overlay-head">
+      <div style="display:flex;align-items:center;gap:12px;">
+        <h2 style="margin:0;font-size:1.35rem;letter-spacing:-0.02em;">Library</h2>
+        <span id="libraryCount" class="badge">0 books</span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button id="gridAddFileBtn" class="btn btn-sm btn-primary" type="button">+ Add File</button>
+        <button id="closeGridBtn" class="btn btn-sm" type="button">Back to Player</button>
+      </div>
+    </div>
+    <div class="library-toolbar">
+      <input id="gridSearch" class="input" type="search" placeholder="Search title or author…">
+      <div class="filter-pills" id="gridFilters">
+        <button type="button" class="pill-btn active" data-filter="all">All</button>
+        <button type="button" class="pill-btn" data-filter="opfs">OPFS Offline</button>
+        <button type="button" class="pill-btn" data-filter="url">URL</button>
+        <button type="button" class="pill-btn" data-filter="local">Local</button>
+      </div>
+      <select id="gridSort" class="select" style="width:auto;margin-left:auto;">
+        <option value="recent">Recently Added</option>
+        <option value="title">Title A–Z</option>
+        <option value="progress">Progress</option>
+      </select>
+    </div>
+    <div id="libraryGrid" class="library-grid">
+      <div class="empty-state">No books in your library yet.</div>
+    </div>
+  </section>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

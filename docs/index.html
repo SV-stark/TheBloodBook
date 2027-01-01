@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TheBloodBook — Local-First M4B &amp; MP3 Audiobook Player</title>
+  <meta name="description" content="A fast, privacy-first PWA audiobook player powered by Blood WebAssembly. Play local M4B/MP3 files or resumable HTTP Range URLs with zero server uploads.">
+  <meta name="theme-color" content="#0d0f14">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="landing-wrap">
+    <header class="topbar">
+      <a class="brand" href="./index.html">
+        <img src="./icon.svg" alt="TheBloodBook logo">
+        <span>TheBloodBook</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#architecture">Architecture</a>
+        <a class="btn btn-sm btn-primary" href="./player.html">Open Player</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div>
+          <div class="pill">⚡ Blood → WebAssembly · 37 KB core</div>
+          <h1>Your audiobooks.<br><span>Never uploaded.</span></h1>
+          <p>
+            A Flow-inspired, offline-first PWA audiobook player for <strong>.m4b</strong> and <strong>.mp3</strong> files.
+            Drop in local files or paste any resumable HTTP Range URL — chapters, cover art, and metadata are parsed client-side in Blood WebAssembly.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="./player.html">Launch Web Player</a>
+            <button id="installBtn" class="btn hidden" type="button">Install PWA</button>
+            <a class="btn btn-ghost" href="#architecture">How it works →</a>
+          </div>
+        </div>
+
+        <div class="hero-card" aria-hidden="true">
+          <div class="mock-cover">
+            <div class="mock-cover-meta">
+              <strong>Faststart M4B Parsing</strong>
+              Reads only the <code>moov</code> atom via byte ranges
+            </div>
+          </div>
+          <div class="scrubber-labels">
+            <span>Chapter 2 · 14:22</span>
+            <span>00:48:10</span>
+          </div>
+          <div class="mock-bar"><span></span></div>
+          <div class="mock-chapters">
+            <div class="mock-ch"><span>Opening Credits</span><span>00:00</span></div>
+            <div class="mock-ch"><span>Preface</span><span>01:18</span></div>
+            <div class="mock-ch active"><span>Chapter 1: Getting Started</span><span>06:42</span></div>
+            <div class="mock-ch"><span>Chapter 2: Deep Dive</span><span>21:05</span></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="features">
+        <h2 class="section-title">Built for long-form listening</h2>
+        <p class="section-sub">Zero backend, zero tracking, zero gigabyte uploads — everything runs inside your browser.</p>
+        <div class="grid-3">
+          <article class="feature-card">
+            <h3>100% Local &amp; Private</h3>
+            <p>Local <code>.m4b</code> and <code>.mp3</code> files stream via <code>ObjectURL</code> and never leave your device. Save books into the browser's Origin Private File System (OPFS) for offline playback.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Embedded Chapters &amp; Art</h3>
+            <p><code>bloodbook.wasm</code> parses MP4 <code>mvhd</code>, <code>ilst</code> metadata, <code>covr</code> artwork, Nero <code>chpl</code> chapters, and MP3 ID3v2.3/2.4 tags directly from byte slices.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Resumable HTTP Range URLs</h3>
+            <p>Paste any CORS-enabled <code>206 Partial Content</code> URL to stream instantly, read only the <code>moov</code> atom for chapters, and pause/resume offline OPFS downloads with <code>If-Range</code> + <code>ETag</code>.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Bookmarks &amp; Notes</h3>
+            <p>Capture timestamped notes tied to chapters, resume exactly where you stopped, and export/import your library state as portable JSON.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Audiobook Controls</h3>
+            <p>Dual book/chapter scrubbers, 0.75×–2.5× speed with pitch preservation, −15s / +30s skip, end-of-chapter sleep timer, keyboard shortcuts, and Media Session lock-screen controls.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Installable Offline PWA</h3>
+            <p>Zero external JS frameworks, tiny 37 KB Wasm binary, and a stale-while-revalidate Service Worker so it opens instantaneously on desktop and mobile.</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="architecture">
+        <h2 class="section-title">How it works under the hood</h2>
+        <p class="section-sub">One unified byte-range adapter feeds both local files and remote URLs into the same Blood WebAssembly parser.</p>
+        <div class="arch-strip">
+          <div class="arch-node">Local File (<code>File.slice</code>)</div>
+          <span class="arch-arrow">+</span>
+          <div class="arch-node">OPFS Offline Cache</div>
+          <span class="arch-arrow">+</span>
+          <div class="arch-node">HTTP 206 Range URL</div>
+          <span class="arch-arrow">→</span>
+          <div class="arch-node accent">bloodbook.wasm (Blood)</div>
+          <span class="arch-arrow">→</span>
+          <div class="arch-node">&lt;audio&gt; + IndexedDB + MediaSession</div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>TheBloodBook · Pure Blood WebAssembly + Vanilla PWA</span>
+      <span><a href="./player.html">Open Player</a> · Works offline once visited</span>
+    </footer>
+  </div>
+
+  <script>
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
+    let deferredPrompt = null;
+    const installBtn = document.getElementById('installBtn');
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredPrompt = e;
+      installBtn.classList.remove('hidden');
+    });
+    installBtn.addEventListener('click', async () => {
+      if (!deferredPrompt) return;
+      deferredPrompt.prompt();
+      await deferredPrompt.userChoice;
+      deferredPrompt = null;
+      installBtn.classList.add('hidden');
+    });
+  </script>
+</body>
+</html>

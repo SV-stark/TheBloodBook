@@ -1,0 +1,149 @@
+namespace bloodbook
+
+fn make_box(tag: str, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(8 + body.len())
+    out.push_u32_be((8 + body.len()).to_u32())
+    out.push_str(tag)
+    out.push_bytes(body)
+    out
+}
+
+fn make_data_box(type_ind: u32, payload: [u8]) -> std.bytes.Bytes {
+    let inner = std.bytes.Bytes.with_capacity(8 + payload.len())
+    inner.push_u32_be(type_ind)
+    inner.push_u32_be(0)
+    inner.push_bytes(payload)
+    make_box("data", inner.view_of())
+}
+
+test "parse synthetic m4b moov with mvhd, ilst metadata, covr, and chpl chapters" {
+    // mvhd v0: timescale=1000, duration=120000 (2 minutes)
+    let mvhd_body = std.bytes.Bytes.new()
+    mvhd_body.push_byte(0) // version 0
+    mvhd_body.push_u24_be(0) // flags
+    mvhd_body.push_u32_be(0) // ctime
+    mvhd_body.push_u32_be(0) // mtime
+    mvhd_body.push_u32_be(1000) // timescale
+    mvhd_body.push_u32_be(120000) // duration
+    let mvhd = make_box("mvhd", mvhd_body.view_of())
+
+    // Nero chpl v1 with 2 chapters: 0ms "Intro", 30000ms "Chapter 1"
+    let chpl_body = std.bytes.Bytes.new()
+    chpl_body.push_byte(1) // version 1
+    chpl_body.push_u24_be(0) // flags
+    chpl_body.push_u32_be(0) // reserved
+    chpl_body.push_byte(2) // count
+    // Chapter 1: 0 ticks
+    chpl_body.push_u64_be(0)
+    chpl_body.push_byte(5)
+    chpl_body.push_str("Intro")
+    // Chapter 2: 30s = 300_000_000 ticks
+    chpl_body.push_u64_be(300000000)
+    chpl_body.push_byte(9)
+    chpl_body.push_str("Chapter 1")
+    let chpl = make_box("chpl", chpl_body.view_of())
+
+    // ilst with title, author, and covr JPEG bytes
+    let ilst_body = std.bytes.Bytes.new()
+    let nam_data = make_data_box(1, std.bytes.of_str("Blood, Powder, and Residue").view_of())
+    let nam_box = std.bytes.Bytes.new()
+    nam_box.push_u32_be((8 + nam_data.len()).to_u32())
+    nam_box.push_byte(169)
+    nam_box.push_str("nam")
+    nam_box.push_bytes(nam_data.view_of())
+    ilst_body.push_bytes(nam_box.view_of())
+
+    let art_data = make_data_box(1, std.bytes.of_str("Beth A. Bechky").view_of())
+    let art_box = std.bytes.Bytes.new()
+    art_box.push_u32_be((8 + art_data.len()).to_u32())
+    art_box.push_byte(169)
+    art_box.push_str("ART")
+    art_box.push_bytes(art_data.view_of())
+    ilst_body.push_bytes(art_box.view_of())
+
+    let fake_jpg = std.bytes.Bytes.new()
+    fake_jpg.push_byte(255)
+    fake_jpg.push_byte(216)
+    fake_jpg.push_byte(255)
+    fake_jpg.push_byte(217)
+    let covr_data = make_data_box(13, fake_jpg.view_of())
+    let covr = make_box("covr", covr_data.view_of())
+    ilst_body.push_bytes(covr.view_of())
+
+    let ilst = make_box("ilst", ilst_body.view_of())
+    let meta_body = std.bytes.Bytes.new()
+    meta_body.push_u32_be(0) // FullBox version+flags
+    meta_body.push_bytes(ilst.view_of())
+    let meta_box = make_box("meta", meta_body.view_of())
+
+    let udta_body = std.bytes.Bytes.new()
+    udta_body.push_bytes(meta_box.view_of())
+    udta_body.push_bytes(chpl.view_of())
+    let udta = make_box("udta", udta_body.view_of())
+
+    let moov_body = std.bytes.Bytes.new()
+    moov_body.push_bytes(mvhd.view_of())
+    moov_body.push_bytes(udta.view_of())
+    let moov = make_box("moov", moov_body.view_of())
+
+    let parsed = parse_moov_bytes(moov.view_of())
+    assert parsed.format == "m4b"
+    assert parsed.title == "Blood, Powder, and Residue"
+    assert parsed.author == "Beth A. Bechky"
+    assert parsed.duration_ms == 120000
+    assert parsed.cover.found == true
+    assert parsed.cover.mime == "image/jpeg"
+    assert parsed.cover.length == 4
+    assert parsed.chapters.len() == 2
+    let c0 = parsed.chapters.get_cloned(0) ?? Chapter { title: "", start_ms: 0, end_ms: 0 }
+    let c1 = parsed.chapters.get_cloned(1) ?? Chapter { title: "", start_ms: 0, end_ms: 0 }
+    assert c0.title == "Intro"
+    assert c0.start_ms == 0
+    assert c0.end_ms == 30000
+    assert c1.title == "Chapter 1"
+    assert c1.start_ms == 30000
+    assert c1.end_ms == 120000
+}
+
+test "parse synthetic id3v2.3 mp3 header" {
+    let tit2_body = std.bytes.Bytes.new()
+    tit2_body.push_byte(3) // UTF-8
+    tit2_body.push_str("Sample Book")
+    let tpe1_body = std.bytes.Bytes.new()
+    tpe1_body.push_byte(3)
+    tpe1_body.push_str("Jane Doe")
+
+    let frames = std.bytes.Bytes.new()
+    frames.push_str("TIT2")
+    frames.push_u32_be(tit2_body.len().to_u32())
+    frames.push_u16_be(0)
+    frames.push_bytes(tit2_body.view_of())
+    frames.push_str("TPE1")
+    frames.push_u32_be(tpe1_body.len().to_u32())
+    frames.push_u16_be(0)
+    frames.push_bytes(tpe1_body.view_of())
+
+    let tag = std.bytes.Bytes.new()
+    tag.push_str("ID3")
+    tag.push_byte(3) // v2.3
+    tag.push_byte(0)
+    tag.push_byte(0) // flags
+    // synchsafe size (<128 fits in lowest byte)
+    tag.push_byte(0)
+    tag.push_byte(0)
+    tag.push_byte(0)
+    tag.push_byte(frames.len().to_u8())
+    tag.push_bytes(frames.view_of())
+
+    let parsed = parse_id3_bytes(tag.view_of())
+    assert parsed.format == "mp3"
+    assert parsed.title == "Sample Book"
+    assert parsed.author == "Jane Doe"
+}
+
+test "decode quicktime text sample" {
+    let s = std.bytes.Bytes.new()
+    s.push_u16_be(9)
+    s.push_str("Chapter 1")
+    assert decode_qt_text_sample(s.view_of()) == "Chapter 1"
+}

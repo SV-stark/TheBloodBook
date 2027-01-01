@@ -1,0 +1,36 @@
+name: Check PWA & Wasm
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate PWA assets and JS syntax
+        run: |
+          test -f docs/index.html
+          test -f docs/player.html
+          test -f docs/styles.css
+          test -f docs/icon.svg
+          test -f docs/bloodbook.wasm
+          node --check docs/app.js
+          node --check docs/sw.js
+          node -e "JSON.parse(require('fs').readFileSync('docs/manifest.webmanifest', 'utf8'))"
+          node -e "
+            const fs = require('fs');
+            const b = fs.readFileSync('docs/bloodbook.wasm');
+            if (!WebAssembly.validate(b)) { throw new Error('Invalid WebAssembly binary'); }
+            console.log('Valid bloodbook.wasm:', b.length, 'bytes');
+          "

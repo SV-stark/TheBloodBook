@@ -1,0 +1,964 @@
+namespace bloodbook
+
+@derive(Copy, Eq)
+pub struct AtomHeader {
+    size: u64,
+    header_len: u64,
+    tag_offset: u64,
+}
+
+pub struct Chapter {
+    title: str,
+    start_ms: u64,
+    end_ms: u64,
+}
+
+@derive(Copy, Eq)
+pub struct ChapSample {
+    offset: u64,
+    length: u64,
+    start_ms: u64,
+    end_ms: u64,
+}
+
+pub struct CoverRef {
+    found: bool,
+    offset: u64,
+    length: u64,
+    mime: str,
+}
+
+pub struct BookMeta {
+    format: str,
+    title: str,
+    author: str,
+    album: str,
+    narrator: str,
+    year: str,
+    duration_ms: u64,
+    cover: CoverRef,
+    chapters: Vec<Chapter>,
+    chap_samples: Vec<ChapSample>,
+}
+
+fn read_u16_be(b: [u8], off: u64) -> u64 {
+    if off + 2 > b.len() { return 0 }
+    ((b[off].to_u64()) * 256) + (b[off + 1].to_u64())
+}
+
+fn read_u24_be(b: [u8], off: u64) -> u64 {
+    if off + 3 > b.len() { return 0 }
+    ((b[off].to_u64()) * 65536) + ((b[off + 1].to_u64()) * 256) + (b[off + 2].to_u64())
+}
+
+fn read_u32_be(b: [u8], off: u64) -> u64 {
+    if off + 4 > b.len() { return 0 }
+    ((b[off].to_u64()) * 16777216) +
+    ((b[off + 1].to_u64()) * 65536) +
+    ((b[off + 2].to_u64()) * 256) +
+    (b[off + 3].to_u64())
+}
+
+fn read_u64_be(b: [u8], off: u64) -> u64 {
+    if off + 8 > b.len() { return 0 }
+    let hi = read_u32_be(b, off)
+    let lo = read_u32_be(b, off + 4)
+    (hi * 4294967296) + lo
+}
+
+fn read_synchsafe_u32(b: [u8], off: u64) -> u64 {
+    if off + 4 > b.len() { return 0 }
+    (((b[off].to_u64()) & 127) * 2097152) +
+    (((b[off + 1].to_u64()) & 127) * 16384) +
+    (((b[off + 2].to_u64()) & 127) * 128) +
+    ((b[off + 3].to_u64()) & 127)
+}
+
+fn match_tag4(b: [u8], off: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    if off + 4 > b.len() { return false }
+    b[off] == c0 && b[off + 1] == c1 && b[off + 2] == c2 && b[off + 3] == c3
+}
+
+fn read_atom_header(b: [u8], off: u64, end: u64) -> Option<AtomHeader> {
+    if off + 8 > end { return .None }
+    let s32 = read_u32_be(b, off)
+    if s32 == 1 {
+        if off + 16 > end { return .None }
+        let s64 = read_u64_be(b, off + 8)
+        if s64 < 16 { return .None }
+        return .Some(AtomHeader { size: s64, header_len: 16, tag_offset: off + 4 })
+    }
+    if s32 == 0 {
+        return .Some(AtomHeader { size: end - off, header_len: 8, tag_offset: off + 4 })
+    }
+    if s32 < 8 { return .None }
+    .Some(AtomHeader { size: s32, header_len: 8, tag_offset: off + 4 })
+}
+
+fn bytes_to_lossy_utf8(b: [u8], start: u64, end: u64) -> str {
+    let actual_end = if end > b.len() { b.len() } else { end }
+    if start >= actual_end { return "" }
+    let raw = b[start..actual_end]
+    let valid = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        _ => ""
+    }
+    if !valid.is_empty() { return valid }
+    // Safe ASCII fallback when invalid UTF-8 bytes are present (e.g. Latin-1 tags)
+    let out = std.bytes.Bytes.with_capacity(actual_end - start)
+    let i = start
+    while i < actual_end {
+        let byte = b[i]
+        if byte == 0 {
+            // Skip NUL padding
+        } else if byte < 128 {
+            out.push_byte(byte)
+        } else {
+            // Encode Latin-1 codepoint U+0080..U+00FF as 2-byte UTF-8
+            let hi: u8 = 192 | (byte >> 6)
+            let lo: u8 = 128 | (byte & 63)
+            out.push_byte(hi)
+            out.push_byte(lo)
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34) // '"'
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34 { // '"'
+            out.push_str("\\\"")
+        } else if c == 92 { // '\'
+            out.push_str("\\\\")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c < 32 {
+            out.push_byte(32)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1
+    }
+    out.push_byte(34)
+}
+
+fn encode_book_json(meta: BookMeta) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"format\":")
+    push_json_escaped(mut out, meta.format)
+    out.push_str(",\"title\":")
+    push_json_escaped(mut out, meta.title)
+    out.push_str(",\"author\":")
+    push_json_escaped(mut out, meta.author)
+    out.push_str(",\"album\":")
+    push_json_escaped(mut out, meta.album)
+    out.push_str(",\"narrator\":")
+    push_json_escaped(mut out, meta.narrator)
+    out.push_str(",\"year\":")
+    push_json_escaped(mut out, meta.year)
+    out.push_str(",\"duration_ms\":")
+    out.push_u64(meta.duration_ms)
+    out.push_str(",\"cover\":")
+    if meta.cover.found {
+        out.push_str("{\"offset\":")
+        out.push_u64(meta.cover.offset)
+        out.push_str(",\"length\":")
+        out.push_u64(meta.cover.length)
+        out.push_str(",\"mime\":")
+        push_json_escaped(mut out, meta.cover.mime)
+        out.push_byte(125)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"chapters\":[")
+    let i: u64 = 0
+    while i < meta.chapters.len() {
+        if i > 0 { out.push_byte(44) }
+        let ch = meta.chapters.get_cloned(i) ?? Chapter { title: "", start_ms: 0, end_ms: 0 }
+        out.push_str("{\"title\":")
+        push_json_escaped(mut out, ch.title)
+        out.push_str(",\"start_ms\":")
+        out.push_u64(ch.start_ms)
+        out.push_str(",\"end_ms\":")
+        out.push_u64(ch.end_ms)
+        out.push_byte(125)
+        i = i + 1
+    }
+    out.push_str("],\"chap_track\":[")
+    let k: u64 = 0
+    while k < meta.chap_samples.len() {
+        if k > 0 { out.push_byte(44) }
+        let s = meta.chap_samples.get_cloned(k) ?? ChapSample { offset: 0, length: 0, start_ms: 0, end_ms: 0 }
+        out.push_str("{\"offset\":")
+        out.push_u64(s.offset)
+        out.push_str(",\"length\":")
+        out.push_u64(s.length)
+        out.push_str(",\"start_ms\":")
+        out.push_u64(s.start_ms)
+        out.push_str(",\"end_ms\":")
+        out.push_u64(s.end_ms)
+        out.push_byte(125)
+        k = k + 1
+    }
+    out.push_str("]}")
+    out
+}
+
+fn empty_meta(fmt: str) -> BookMeta {
+    BookMeta {
+        format: fmt.clone(),
+        title: "",
+        author: "",
+        album: "",
+        narrator: "",
+        year: "",
+        duration_ms: 0,
+        cover: CoverRef { found: false, offset: 0, length: 0, mime: "" },
+        chapters: [],
+        chap_samples: [],
+    }
+}
+
+fn parse_mvhd(b: [u8], payload: u64, end: u64, mut meta: BookMeta) {
+    if payload + 4 > end { return }
+    let ver = b[payload]
+    if ver == 0 {
+        if payload + 20 > end { return }
+        let timescale = read_u32_be(b, payload + 12)
+        let duration = read_u32_be(b, payload + 16)
+        if timescale > 0 {
+            meta.duration_ms = (duration * 1000) / timescale
+        }
+    } else if ver == 1 {
+        if payload + 32 > end { return }
+        let timescale = read_u32_be(b, payload + 20)
+        let duration = read_u64_be(b, payload + 24)
+        if timescale > 0 {
+            meta.duration_ms = (duration / timescale) * 1000 + (((duration % timescale) * 1000) / timescale)
+        }
+    }
+}
+
+fn parse_chpl(b: [u8], payload: u64, end: u64, mut meta: BookMeta) {
+    // Nero chpl: version(1) + flags(3) + reserved(4) + count(1) + entries
+    if payload + 9 > end { return }
+    let ver = b[payload]
+    let count_off = if ver == 1 { payload + 8 } else { payload + 4 }
+    if count_off >= end { return }
+    let count = b[count_off].to_u64()
+    let p = count_off + 1
+    let parsed: Vec<Chapter> = []
+    let i: u64 = 0
+    while i < count && p + 9 <= end {
+        let ticks = read_u64_be(b, p)
+        let start_ms = ticks / 10000
+        let title_len = b[p + 8].to_u64()
+        let title_start = p + 9
+        let title_end = title_start + title_len
+        if title_end > end { break }
+        let title = bytes_to_lossy_utf8(b, title_start, title_end)
+        parsed.push(Chapter { title: title, start_ms: start_ms, end_ms: 0 })
+        p = title_end
+        i = i + 1
+    }
+    // Fill end_ms from next chapter's start_ms (and book duration for the last chapter)
+    let j: u64 = 0
+    let n = parsed.len()
+    let finalized: Vec<Chapter> = []
+    while j < n {
+        let cur = parsed.get_cloned(j) ?? Chapter { title: "", start_ms: 0, end_ms: 0 }
+        let end_ms = if j + 1 < n {
+            let nxt = parsed.get_cloned(j + 1) ?? Chapter { title: "", start_ms: 0, end_ms: 0 }
+            nxt.start_ms
+        } else {
+            meta.duration_ms
+        }
+        finalized.push(Chapter { title: cur.title, start_ms: cur.start_ms, end_ms: end_ms })
+        j = j + 1
+    }
+    if !finalized.is_empty() {
+        meta.chapters = finalized
+    }
+}
+
+fn find_data_box(b: [u8], start: u64, end: u64) -> Option<AtomHeader> {
+    let p = start
+    while p + 8 <= end {
+        let h_opt = read_atom_header(b, p, end)
+        let .Some(h) = h_opt else { return .None }
+        if p + h.size > end { return .None }
+        if match_tag4(b, h.tag_offset, 100, 97, 116, 97) { // 'data'
+            return .Some(AtomHeader { size: h.size, header_len: h.header_len, tag_offset: p })
+        }
+        p = p + h.size
+    }
+    .None
+}
+
+fn parse_ilst_text(b: [u8], start: u64, end: u64) -> str {
+    let d_opt = find_data_box(b, start, end)
+    let .Some(d) = d_opt else { return "" }
+    let box_start = d.tag_offset
+    let payload = box_start + d.header_len
+    let box_end = box_start + d.size
+    // data box has type_indicator(4) + locale(4) before UTF-8 payload
+    if payload + 8 > box_end { return "" }
+    bytes_to_lossy_utf8(b, payload + 8, box_end)
+}
+
+fn parse_ilst(b: [u8], start: u64, end: u64, mut meta: BookMeta) {
+    let p = start
+    while p + 8 <= end {
+        let h_opt = read_atom_header(b, p, end)
+        let .Some(h) = h_opt else { break }
+        if p + h.size > end { break }
+        let body_start = p + h.header_len
+        let body_end = p + h.size
+        // 0xA9 = 169 ('©')
+        if match_tag4(b, h.tag_offset, 169, 110, 97, 109) { // '©nam'
+            let v = parse_ilst_text(b, body_start, body_end)
+            if !v.is_empty() { meta.title = v }
+        } else if match_tag4(b, h.tag_offset, 169, 65, 82, 84) { // '©ART'
+            let v = parse_ilst_text(b, body_start, body_end)
+            if !v.is_empty() { meta.author = v }
+        } else if match_tag4(b, h.tag_offset, 97, 65, 82, 84) { // 'aART'
+            if meta.author.is_empty() {
+                let v = parse_ilst_text(b, body_start, body_end)
+                if !v.is_empty() { meta.author = v }
+            }
+        } else if match_tag4(b, h.tag_offset, 169, 97, 108, 98) { // '©alb'
+            let v = parse_ilst_text(b, body_start, body_end)
+            if !v.is_empty() { meta.album = v }
+        } else if match_tag4(b, h.tag_offset, 169, 119, 114, 116) || match_tag4(b, h.tag_offset, 169, 110, 114, 116) { // '©wrt' / '©nrt'
+            let v = parse_ilst_text(b, body_start, body_end)
+            if !v.is_empty() { meta.narrator = v }
+        } else if match_tag4(b, h.tag_offset, 169, 100, 97, 121) { // '©day'
+            let v = parse_ilst_text(b, body_start, body_end)
+            if !v.is_empty() { meta.year = v }
+        } else if match_tag4(b, h.tag_offset, 99, 111, 118, 114) { // 'covr'
+            if !meta.cover.found {
+                let d_opt = find_data_box(b, body_start, body_end)
+                if d_opt is .Some(d) {
+                    let box_start = d.tag_offset
+                    let payload = box_start + d.header_len
+                    let box_end = box_start + d.size
+                    if payload + 8 < box_end {
+                        let type_ind = read_u32_be(b, payload)
+                        let mime = if type_ind == 13 { "image/jpeg" } else if type_ind == 14 { "image/png" } else { "image/jpeg" }
+                        meta.cover = CoverRef {
+                            found: true,
+                            offset: payload + 8,
+                            length: box_end - (payload + 8),
+                            mime: mime,
+                        }
+                    }
+                }
+            }
+        }
+        p = p + h.size
+    }
+}
+
+fn parse_meta_box(b: [u8], start: u64, end: u64, mut meta: BookMeta) {
+    // 'meta' is a FullBox: version(1) + flags(3) before child atoms
+    if start + 4 >= end { return }
+    let p = start + 4
+    while p + 8 <= end {
+        let h_opt = read_atom_header(b, p, end)
+        let .Some(h) = h_opt else { break }
+        if p + h.size > end { break }
+        if match_tag4(b, h.tag_offset, 105, 108, 115, 116) { // 'ilst'
+            parse_ilst(b, p + h.header_len, p + h.size, mut meta)
+        }
+        p = p + h.size
+    }
+}
+
+fn parse_udta(b: [u8], start: u64, end: u64, mut meta: BookMeta) {
+    let p = start
+    while p + 8 <= end {
+        let h_opt = read_atom_header(b, p, end)
+        let .Some(h) = h_opt else { break }
+        if p + h.size > end { break }
+        let body_start = p + h.header_len
+        let body_end = p + h.size
+        if match_tag4(b, h.tag_offset, 99, 104, 112, 108) { // 'chpl'
+            parse_chpl(b, body_start, body_end, mut meta)
+        } else if match_tag4(b, h.tag_offset, 109, 101, 116, 97) { // 'meta'
+            parse_meta_box(b, body_start, body_end, mut meta)
+        }
+        p = p + h.size
+    }
+}
+
+pub struct QtTrack {
+    track_id: u64,
+    hdlr_is_text: bool,
+    hdlr_is_sound: bool,
+    timescale: u64,
+    stts_start: u64,
+    stts_end: u64,
+    stsc_start: u64,
+    stsc_end: u64,
+    stsz_start: u64,
+    stsz_end: u64,
+    stco_start: u64,
+    stco_end: u64,
+    stco_is_64: bool,
+    chap_refs: Vec<u64>,
+}
+
+fn empty_track() -> QtTrack {
+    QtTrack {
+        track_id: 0,
+        hdlr_is_text: false,
+        hdlr_is_sound: false,
+        timescale: 0,
+        stts_start: 0,
+        stts_end: 0,
+        stsc_start: 0,
+        stsc_end: 0,
+        stsz_start: 0,
+        stsz_end: 0,
+        stco_start: 0,
+        stco_end: 0,
+        stco_is_64: false,
+        chap_refs: [],
+    }
+}
+
+fn parse_stbl(b: [u8], start: u64, end: u64, mut tr: QtTrack) {
+    let p = start
+    while p + 8 <= end {
+        let h_opt = read_atom_header(b, p, end)
+        let .Some(h) = h_opt else { break }
+        if p + h.size > end { break }
+        let bs = p + h.header_len
+        let be = p + h.size
+        if match_tag4(b, h.tag_offset, 115, 116, 116, 115) { // 'stts'
+            tr.stts_start = bs
+            tr.stts_end = be
+        } else if match_tag4(b, h.tag_offset, 115, 116, 115, 99) { // 'stsc'
+            tr.stsc_start = bs
+            tr.stsc_end = be
+        } else if match_tag4(b, h.tag_offset, 115, 116, 115, 122) { // 'stsz'
+            tr.stsz_start = bs
+            tr.stsz_end = be
+        } else if match_tag4(b, h.tag_offset, 115, 116, 99, 111) { // 'stco'
+            tr.stco_start = bs
+            tr.stco_end = be
+            tr.stco_is_64 = false
+        } else if match_tag4(b, h.tag_offset, 99, 111, 54, 52) { // 'co64'
+            tr.stco_start = bs
+            tr.stco_end = be
+            tr.stco_is_64 = true
+        }
+        p = be
+    }
+}
+
+fn parse_minf(b: [u8], start: u64, end: u64, mut tr: QtTrack) {
+    let p = start
+    while p + 8 <= end {
+        let h_opt = read_atom_header(b, p, end)
+        let .Some(h) = h_opt else { break }
+        if p + h.size > end { break }
+        if match_tag4(b, h.tag_offset, 115, 116, 98, 108) { // 'stbl'
+            parse_stbl(b, p + h.header_len, p + h.size, mut tr)
+        }
+        p = p + h.size
+    }
+}
+
+fn parse_mdia(b: [u8], start: u64, end: u64, mut tr: QtTrack) {
+    let p = start
+    while p + 8 <= end {
+        let h_opt = read_atom_header(b, p, end)
+        let .Some(h) = h_opt else { break }
+        if p + h.size > end { break }
+        let bs = p + h.header_len
+        let be = p + h.size
+        if match_tag4(b, h.tag_offset, 109, 100, 104, 100) { // 'mdhd'
+            if bs + 16 <= be {
+                let ver = b[bs]
+                if ver == 1 && bs + 24 <= be {
+                    tr.timescale = read_u32_be(b, bs + 20)
+                } else if ver == 0 && bs + 16 <= be {
+                    tr.timescale = read_u32_be(b, bs + 12)
+                }
+            }
+        } else if match_tag4(b, h.tag_offset, 104, 100, 108, 114) { // 'hdlr'
+            if bs + 12 <= be {
+                if match_tag4(b, bs + 8, 116, 101, 120, 116) || match_tag4(b, bs + 8, 115, 98, 116, 108) { // 'text' / 'sbtl'
+                    tr.hdlr_is_text = true
+                } else if match_tag4(b, bs + 8, 115, 111, 117, 110) { // 'soun'
+                    tr.hdlr_is_sound = true
+                }
+            }
+        } else if match_tag4(b, h.tag_offset, 109, 105, 110, 102) { // 'minf'
+            parse_minf(b, bs, be, mut tr)
+        }
+        p = be
+    }
+}
+
+fn parse_tref(b: [u8], start: u64, end: u64, mut tr: QtTrack) {
+    let p = start
+    while p + 8 <= end {
+        let h_opt = read_atom_header(b, p, end)
+        let .Some(h) = h_opt else { break }
+        if p + h.size > end { break }
+        let bs = p + h.header_len
+        let be = p + h.size
+        if match_tag4(b, h.tag_offset, 99, 104, 97, 112) { // 'chap'
+            let k = bs
+            while k + 4 <= be {
+                tr.chap_refs.push(read_u32_be(b, k))
+                k = k + 4
+            }
+        }
+        p = be
+    }
+}
+
+fn parse_trak(b: [u8], start: u64, end: u64) -> QtTrack {
+    let tr = empty_track()
+    let p = start
+    while p + 8 <= end {
+        let h_opt = read_atom_header(b, p, end)
+        let .Some(h) = h_opt else { break }
+        if p + h.size > end { break }
+        let bs = p + h.header_len
+        let be = p + h.size
+        if match_tag4(b, h.tag_offset, 116, 107, 104, 100) { // 'tkhd'
+            if bs + 16 <= be {
+                let ver = b[bs]
+                if ver == 1 && bs + 24 <= be {
+                    tr.track_id = read_u32_be(b, bs + 20)
+                } else if ver == 0 && bs + 16 <= be {
+                    tr.track_id = read_u32_be(b, bs + 12)
+                }
+            }
+        } else if match_tag4(b, h.tag_offset, 116, 114, 101, 102) { // 'tref'
+            parse_tref(b, bs, be, mut tr)
+        } else if match_tag4(b, h.tag_offset, 109, 100, 105, 97) { // 'mdia'
+            parse_mdia(b, bs, be, mut tr)
+        }
+        p = be
+    }
+    tr
+}
+
+fn extract_qt_chap_samples(b: [u8], tr: QtTrack, book_duration_ms: u64) -> Vec<ChapSample> {
+    let out: Vec<ChapSample> = []
+    if tr.stsz_start + 12 > tr.stsz_end || tr.stco_start + 8 > tr.stco_end || tr.stts_start + 8 > tr.stts_end {
+        return out
+    }
+    let default_size = read_u32_be(b, tr.stsz_start + 4)
+    let sample_count = read_u32_be(b, tr.stsz_start + 8)
+    let chunk_count = read_u32_be(b, tr.stco_start + 4)
+    let stts_count = read_u32_be(b, tr.stts_start + 4)
+    if sample_count == 0 || chunk_count == 0 || sample_count > 10000 {
+        return out
+    }
+
+    // Build chunk offsets
+    let chunk_offsets: Vec<u64> = []
+    let c: u64 = 0
+    while c < chunk_count {
+        if tr.stco_is_64 {
+            let off = tr.stco_start + 8 + (c * 8)
+            if off + 8 > tr.stco_end { break }
+            chunk_offsets.push(read_u64_be(b, off))
+        } else {
+            let off = tr.stco_start + 8 + (c * 4)
+            if off + 4 > tr.stco_end { break }
+            chunk_offsets.push(read_u32_be(b, off))
+        }
+        c = c + 1
+    }
+
+    // Build sample sizes
+    let sizes: Vec<u64> = []
+    let si: u64 = 0
+    while si < sample_count {
+        if default_size > 0 {
+            sizes.push(default_size)
+        } else {
+            let off = tr.stsz_start + 12 + (si * 4)
+            if off + 4 > tr.stsz_end { break }
+            sizes.push(read_u32_be(b, off))
+        }
+        si = si + 1
+    }
+
+    // Build sample durations (in track timescale ticks)
+    let durs: Vec<u64> = []
+    let ti: u64 = 0
+    while ti < stts_count && durs.len() < sample_count {
+        let off = tr.stts_start + 8 + (ti * 8)
+        if off + 8 > tr.stts_end { break }
+        let cnt = read_u32_be(b, off)
+        let delta = read_u32_be(b, off + 4)
+        let r: u64 = 0
+        while r < cnt && durs.len() < sample_count {
+            durs.push(delta)
+            r = r + 1
+        }
+        ti = ti + 1
+    }
+
+    // Walk stsc to map samples -> (chunk_index, byte_offset)
+    let stsc_count = if tr.stsc_start + 8 <= tr.stsc_end { read_u32_be(b, tr.stsc_start + 4) } else { 0 }
+    let ts = if tr.timescale > 0 { tr.timescale } else { 1000 }
+    let sample_idx: u64 = 0
+    let cur_ticks: u64 = 0
+    let ci: u64 = 0
+    let stsc_idx: u64 = 0
+    let spc: u64 = 1
+
+    while ci < chunk_offsets.len() && sample_idx < sizes.len() {
+        // Advance stsc entry if next entry starts at or before (ci + 1)
+        while stsc_idx < stsc_count {
+            let e_off = tr.stsc_start + 8 + (stsc_idx * 12)
+            if e_off + 12 > tr.stsc_end { break }
+            let first_chunk = read_u32_be(b, e_off)
+            if first_chunk <= ci + 1 {
+                spc = read_u32_be(b, e_off + 4)
+                stsc_idx = stsc_idx + 1
+            } else {
+                break
+            }
+        }
+        if spc == 0 { spc = 1 }
+        let chunk_off = chunk_offsets.get_cloned(ci) ?? 0
+        let in_chunk: u64 = 0
+        while in_chunk < spc && sample_idx < sizes.len() {
+            let s_len = sizes.get_cloned(sample_idx) ?? 0
+            let s_dur = if sample_idx < durs.len() { durs.get_cloned(sample_idx) ?? 0 } else { 0 }
+            let start_ms = (cur_ticks / ts) * 1000 + (((cur_ticks % ts) * 1000) / ts)
+            let next_ticks = cur_ticks + s_dur
+            let end_ms = if sample_idx + 1 < sizes.len() {
+                (next_ticks / ts) * 1000 + (((next_ticks % ts) * 1000) / ts)
+            } else {
+                let calc = (next_ticks / ts) * 1000 + (((next_ticks % ts) * 1000) / ts)
+                if calc > 0 { calc } else { book_duration_ms }
+            }
+            out.push(ChapSample { offset: chunk_off, length: s_len, start_ms: start_ms, end_ms: end_ms })
+            chunk_off = chunk_off + s_len
+            cur_ticks = next_ticks
+            sample_idx = sample_idx + 1
+            in_chunk = in_chunk + 1
+        }
+        ci = ci + 1
+    }
+    out
+}
+
+fn find_chap_track_samples(b: [u8], tracks: [QtTrack], book_duration_ms: u64) -> Vec<ChapSample> {
+    // Prefer track referenced by sound track's `tref/chap` that is a text/sbtl track
+    let ti: u64 = 0
+    while ti < tracks.len() {
+        let tr = tracks[ti].clone()
+        if tr.hdlr_is_sound && !tr.chap_refs.is_empty() {
+            let ri: u64 = 0
+            while ri < tr.chap_refs.len() {
+                let ref_id = tr.chap_refs.get_cloned(ri) ?? 0
+                let tj: u64 = 0
+                while tj < tracks.len() {
+                    let cand = tracks[tj].clone()
+                    if cand.track_id == ref_id && cand.hdlr_is_text {
+                        let s = extract_qt_chap_samples(b, cand, book_duration_ms)
+                        if !s.is_empty() { return s }
+                    }
+                    tj = tj + 1
+                }
+                ri = ri + 1
+            }
+        }
+        ti = ti + 1
+    }
+    // Fallback: first text/sbtl track with samples
+    let tk: u64 = 0
+    while tk < tracks.len() {
+        let cand = tracks[tk].clone()
+        if cand.hdlr_is_text {
+            let s = extract_qt_chap_samples(b, cand, book_duration_ms)
+            if !s.is_empty() { return s }
+        }
+        tk = tk + 1
+    }
+    []
+}
+
+pub fn decode_qt_text_sample(b: [u8]) -> str {
+    if b.len() < 2 { return "" }
+    let text_len = read_u16_be(b, 0)
+    let end = if 2 + text_len <= b.len() { 2 + text_len } else { b.len() }
+    if end <= 2 { return "" }
+    // Handle UTF-16 BOM if present inside QuickTime text sample
+    if end >= 4 && ((b[2] == 254 && b[3] == 255) || (b[2] == 255 && b[3] == 254)) {
+        let le = b[2] == 255
+        let out = std.bytes.Bytes.with_capacity((end - 4) / 2)
+        let i: u64 = 4
+        while i + 1 < end {
+            let cu = if le {
+                (b[i].to_u64()) + ((b[i + 1].to_u64()) * 256)
+            } else {
+                ((b[i].to_u64()) * 256) + (b[i + 1].to_u64())
+            }
+            if cu == 0 { break }
+            if cu < 128 {
+                out.push_byte(cu.to_u8())
+            } else if cu < 2048 {
+                out.push_byte((192 | (cu >> 6)).to_u8())
+                out.push_byte((128 | (cu & 63)).to_u8())
+            } else {
+                out.push_byte((224 | (cu >> 12)).to_u8())
+                out.push_byte((128 | ((cu >> 6) & 63)).to_u8())
+                out.push_byte((128 | (cu & 63)).to_u8())
+            }
+            i = i + 2
+        }
+        return try { out.to_str()? } catch { _ => "" }
+    }
+    bytes_to_lossy_utf8(b, 2, end)
+}
+
+pub fn parse_moov_bytes(b: [u8]) -> BookMeta {
+    let meta = empty_meta("m4b")
+    let tracks: Vec<QtTrack> = []
+    let total = b.len()
+    let p: u64 = 0
+    let end = total
+    // Accept either a raw moov box (starting with [size][moov]) or its child payload
+    if total >= 8 {
+        if read_atom_header(b, 0, total) is .Some(top) {
+            if match_tag4(b, top.tag_offset, 109, 111, 111, 118) { // 'moov'
+                p = top.header_len
+                if top.size <= total {
+                    end = top.size
+                }
+            }
+        }
+    }
+    while p + 8 <= end {
+        let h_opt = read_atom_header(b, p, end)
+        let .Some(h) = h_opt else { break }
+        if p + h.size > end { break }
+        let body_start = p + h.header_len
+        let body_end = p + h.size
+        if match_tag4(b, h.tag_offset, 109, 118, 104, 100) { // 'mvhd'
+            parse_mvhd(b, body_start, body_end, mut meta)
+        } else if match_tag4(b, h.tag_offset, 116, 114, 97, 107) { // 'trak'
+            tracks.push(parse_trak(b, body_start, body_end))
+        } else if match_tag4(b, h.tag_offset, 117, 100, 116, 97) { // 'udta'
+            parse_udta(b, body_start, body_end, mut meta)
+        } else if match_tag4(b, h.tag_offset, 109, 101, 116, 97) { // 'meta'
+            parse_meta_box(b, body_start, body_end, mut meta)
+        } else if match_tag4(b, h.tag_offset, 99, 104, 112, 108) { // 'chpl'
+            parse_chpl(b, body_start, body_end, mut meta)
+        }
+        p = p + h.size
+    }
+    // If no Nero `chpl` chapters were present, fall back to QuickTime `chap` text track sample locations
+    if meta.chapters.is_empty() && !tracks.is_empty() {
+        meta.chap_samples = find_chap_track_samples(b, tracks.view_of(), meta.duration_ms)
+    }
+    meta
+}
+
+fn decode_id3_text_frame(b: [u8], start: u64, end: u64) -> str {
+    if start >= end { return "" }
+    let enc = b[start]
+    let p = start + 1
+    if p >= end { return "" }
+    if enc == 0 || enc == 3 {
+        // ISO-8859-1 or UTF-8
+        return bytes_to_lossy_utf8(b, p, end)
+    }
+    if enc == 1 || enc == 2 {
+        // UTF-16 with/without BOM -> extract ASCII/Latin-1 code units cleanly
+        let s = p
+        let little_endian = false
+        if p + 2 <= end {
+            if b[p] == 255 && b[p + 1] == 254 {
+                little_endian = true
+                s = p + 2
+            } else if b[p] == 254 && b[p + 1] == 255 {
+                little_endian = false
+                s = p + 2
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity((end - s) / 2)
+        let i = s
+        while i + 1 < end {
+            let cu = if little_endian {
+                (b[i].to_u64()) + ((b[i + 1].to_u64()) * 256)
+            } else {
+                ((b[i].to_u64()) * 256) + (b[i + 1].to_u64())
+            }
+            if cu == 0 { break }
+            if cu < 128 {
+                out.push_byte(cu.to_u8())
+            } else if cu < 2048 {
+                out.push_byte((192 | (cu >> 6)).to_u8())
+                out.push_byte((128 | (cu & 63)).to_u8())
+            } else {
+                out.push_byte((224 | (cu >> 12)).to_u8())
+                out.push_byte((128 | ((cu >> 6) & 63)).to_u8())
+                out.push_byte((128 | (cu & 63)).to_u8())
+            }
+            i = i + 2
+        }
+        return try { out.to_str()? } catch { _ => "" }
+    }
+    ""
+}
+
+fn find_null_byte(b: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        if b[i] == 0 { return i }
+        i = i + 1
+    }
+    end
+}
+
+pub fn parse_id3_bytes(b: [u8]) -> BookMeta {
+    let meta = empty_meta("mp3")
+    if b.len() < 10 { return meta }
+    if b[0] != 73 || b[1] != 68 || b[2] != 51 { return meta } // 'ID3'
+    let ver = b[3]
+    let tag_size = read_synchsafe_u32(b, 6)
+    let limit = if 10 + tag_size < b.len() { 10 + tag_size } else { b.len() }
+    let p: u64 = 10
+    while p + 10 <= limit {
+        if b[p] == 0 { break } // padding
+        let frame_size = if ver == 4 { read_synchsafe_u32(b, p + 4) } else { read_u32_be(b, p + 4) }
+        if frame_size == 0 { break }
+        let body_start = p + 10
+        let body_end = body_start + frame_size
+        if body_end > limit { break }
+        if match_tag4(b, p, 84, 73, 84, 50) { // 'TIT2'
+            let v = decode_id3_text_frame(b, body_start, body_end)
+            if !v.is_empty() { meta.title = v }
+        } else if match_tag4(b, p, 84, 80, 69, 49) { // 'TPE1'
+            let v = decode_id3_text_frame(b, body_start, body_end)
+            if !v.is_empty() { meta.author = v }
+        } else if match_tag4(b, p, 84, 65, 76, 66) { // 'TALB'
+            let v = decode_id3_text_frame(b, body_start, body_end)
+            if !v.is_empty() { meta.album = v }
+        } else if match_tag4(b, p, 84, 89, 69, 82) || match_tag4(b, p, 84, 68, 82, 67) { // 'TYER' / 'TDRC'
+            let v = decode_id3_text_frame(b, body_start, body_end)
+            if !v.is_empty() { meta.year = v }
+        } else if match_tag4(b, p, 65, 80, 73, 67) && !meta.cover.found { // 'APIC'
+            if body_start + 4 < body_end {
+                let enc = b[body_start]
+                let mime_end = find_null_byte(b, body_start + 1, body_end)
+                let mime = bytes_to_lossy_utf8(b, body_start + 1, mime_end)
+                let after_mime = mime_end + 1
+                if after_mime + 1 < body_end {
+                    let desc_start = after_mime + 1 // skip picture type byte
+                    let img_start = if enc == 1 || enc == 2 {
+                        let k = desc_start
+                        while k + 1 < body_end {
+                            if b[k] == 0 && b[k + 1] == 0 {
+                                k = k + 2
+                                break
+                            }
+                            k = k + 2
+                        }
+                        k
+                    } else {
+                        let nul = find_null_byte(b, desc_start, body_end)
+                        if nul < body_end { nul + 1 } else { body_end }
+                    }
+                    if img_start < body_end {
+                        let safe_mime = if mime.is_empty() { "image/jpeg" } else { mime }
+                        meta.cover = CoverRef {
+                            found: true,
+                            offset: img_start,
+                            length: body_end - img_start,
+                            mime: safe_mime,
+                        }
+                    }
+                }
+            }
+        }
+        p = body_end
+    }
+    meta
+}
+
+fn write_out(src: [u8], mut out: [u8]) -> u32 {
+    let n = src.len()
+    if n > out.len() {
+        return n.to_u32()
+    }
+    let i: u64 = 0
+    while i < n {
+        out[i] = src[i]
+        i = i + 1
+    }
+    n.to_u32()
+}
+
+// Parse an MP4 atom header from >= 8 bytes (16 bytes for extended 64-bit size).
+// Writes JSON {"type":"moov","size":123,"header_len":8} into `out`.
+// Returns required byte length (if > out.len(), caller allocates larger buffer and retries).
+@export("bb_parse_atom_header")
+pub fn bb_parse_atom_header(data: [u8], mut out: [u8]) -> u32 {
+    let h_opt = read_atom_header(data, 0, data.len())
+    let .Some(h) = h_opt else { return 0 }
+    let tag = bytes_to_lossy_utf8(data, h.tag_offset, h.tag_offset + 4)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    buf.push_str("{\"type\":")
+    push_json_escaped(mut buf, tag)
+    buf.push_str(",\"size\":")
+    buf.push_u64(h.size)
+    buf.push_str(",\"header_len\":")
+    buf.push_u64(h.header_len)
+    buf.push_byte(125)
+    write_out(buf.view_of(), mut out)
+}
+
+// Parse an M4B/MP4 `moov` atom (with or without its outer 8-byte header).
+// Writes JSON metadata, cover byte offset/length (relative to `data`), and Nero `chpl` chapters.
+// Returns required byte length (if > out.len(), caller allocates larger buffer and retries).
+@export("bb_parse_moov")
+pub fn bb_parse_moov(data: [u8], mut out: [u8]) -> u32 {
+    let meta = parse_moov_bytes(data)
+    let buf = encode_book_json(meta)
+    write_out(buf.view_of(), mut out)
+}
+
+// Parse an MP3 ID3v2.3/2.4 header + metadata + APIC cover art reference.
+// Returns required byte length (if > out.len(), caller allocates larger buffer and retries).
+@export("bb_parse_id3")
+pub fn bb_parse_id3(data: [u8], mut out: [u8]) -> u32 {
+    let meta = parse_id3_bytes(data)
+    let buf = encode_book_json(meta)
+    write_out(buf.view_of(), mut out)
+}
+
+// Decode a QuickTime text/sbtl chapter sample ([u16_be len][UTF-8 or UTF-16 bytes]) from `mdat`.
+// Writes JSON-escaped string? No, writes raw UTF-8 bytes to `out` and returns required byte length.
+@export("bb_decode_qt_text")
+pub fn bb_decode_qt_text(data: [u8], mut out: [u8]) -> u32 {
+    let title = decode_qt_text_sample(data)
+    let raw = std.bytes.of_str(title)
+    write_out(raw.view_of(), mut out)
+}
+
+// Entry stub for standalone `blood build` if needed.
+pub fn main() -> u8 { 0 }
