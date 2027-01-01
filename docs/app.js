@@ -915,6 +915,59 @@ function parseSmilTimeMs(val) {
   return Number.isFinite(n) ? Math.round(n * 1000) : 0;
 }
 
+const NUM_WORDS = {
+  one: '1', two: '2', three: '3', four: '4', five: '5', six: '6', seven: '7', eight: '8', nine: '9', ten: '10',
+  eleven: '11', twelve: '12', thirteen: '13', fourteen: '14', fifteen: '15', sixteen: '16', seventeen: '17', eighteen: '18', nineteen: '19', twenty: '20',
+};
+
+function normalizeChapterKey(raw, bookTitle = '') {
+  let s = (raw || '').toLowerCase();
+  if (bookTitle) {
+    const bt = bookTitle.toLowerCase().trim();
+    if (bt.length >= 4) s = s.replace(bt, ' ');
+  }
+  s = s.replace(/^\s*\d+\s*[-–—:.]\s*/, ''); // leading "2 - "
+  s = s.replace(/[^a-z0-9\s]+/g, ' ').replace(/\s+/g, ' ').trim();
+  s = s.split(' ').map((w) => NUM_WORDS[w] || w).join(' ');
+  return s;
+}
+
+function isFrontOrBackMatter(label) {
+  return /^(cover|title\s*page|title|copyright|dedication|table\s*of\s*contents|contents|toc|nav|opening\s*credits|end\s*credits|credits|about\s*the\s*author|also\s*by|acknowledg|praise|publisher)/i.test((label || '').trim());
+}
+
+function chapterMatchScore(audioNorm, epubNorm) {
+  if (!audioNorm || !epubNorm) return 0;
+  if (audioNorm === epubNorm) return 100;
+  if (audioNorm.includes(epubNorm) || epubNorm.includes(audioNorm)) return 75;
+  // Compare "chapter N" / "part N" tokens directly
+  const ac = audioNorm.match(/\b(chapter|part|prologue|epilogue|preface|introduction|coda|interlude)\s*(\d*)\b/);
+  const ec = epubNorm.match(/\b(chapter|part|prologue|epilogue|preface|introduction|coda|interlude)\s*(\d*)\b/);
+  if (ac && ec && ac[1] === ec[1] && ac[2] === ec[2]) return 90;
+  const aTokens = new Set(audioNorm.split(' ').filter((t) => t.length > 2));
+  const eTokens = new Set(epubNorm.split(' ').filter((t) => t.length > 2));
+  if (aTokens.size === 0 || eTokens.size === 0) return 0;
+  let hits = 0;
+  for (const t of aTokens) if (eTokens.has(t)) hits++;
+  return Math.round((hits / Math.max(aTokens.size, eTokens.size)) * 60);
+}
+
+function distributeParagraphsOverRange(paragraphs, startMs, endMs) {
+  const out = [];
+  const chDur = Math.max(1000, endMs - startMs);
+  const totalWeight = paragraphs.reduce((acc, p) => acc + Math.max(25, p.text.length), 0) || 1;
+  let cursor = startMs;
+  for (const p of paragraphs) {
+    const w = Math.max(25, p.text.length);
+    const dur = Math.max(p.isHeading ? 1200 : 600, (w / totalWeight) * chDur);
+    const s = Math.round(cursor);
+    const e = Math.round(Math.min(endMs, cursor + dur));
+    out.push({ startMs: s, endMs: Math.max(s + 200, e), text: p.text });
+    cursor += dur;
+  }
+  return out;
+}
+
 async function parseEpubToCues(epubFile, book) {
   const reader = makeFileReader(epubFile);
   const allEntries = await extractAllZipEntriesFromReader(reader, (n) => /\.(xml|opf|xhtml|html|htm|smil)$/i.test(n));
@@ -987,35 +1040,102 @@ async function parseEpubToCues(epubFile, book) {
     if (cues.length > 0) return { cues: cues.sort((a, b) => a.startMs - b.startMs), mode: 'smil' };
   }
 
-  // Standard EPUB fallback: extract paragraphs from spine & distribute proportionally across book duration
-  const paragraphs = [];
+  // Standard EPUB: parse each spine chapter separately for per-chapter sync
+  const epubChapters = [];
   for (const id of spineIds) {
     const m = manifest.get(id);
     if (!m || !/\.(xhtml|html|htm)$/i.test(m.href)) continue;
     const html = await readEntryText(m.href);
     if (!html) continue;
     const doc = dp.parseFromString(html, 'text/html');
-    const blocks = doc.querySelectorAll('h1, h2, h3, h4, p, li, blockquote');
-    for (const el of blocks) {
+    const headingEl = doc.querySelector('h1, h2, title');
+    const heading = (headingEl?.textContent || m.href.split('/').pop() || '').replace(/\s+/g, ' ').trim();
+    const paragraphs = [];
+    for (const el of doc.querySelectorAll('h1, h2, h3, h4, p, li, blockquote')) {
       const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
-      if (t.length >= 2) paragraphs.push(t);
+      if (t.length >= 2) {
+        paragraphs.push({ text: t, isHeading: /^H[1-4]$/.test(el.tagName) });
+      }
+    }
+    if (paragraphs.length > 0) {
+      epubChapters.push({
+        heading,
+        normKey: normalizeChapterKey(heading, book?.title || ''),
+        hrefKey: normalizeChapterKey((m.href.split('/').pop() || '').replace(/\.(xhtml|html|htm)$/i, ''), book?.title || ''),
+        paragraphs,
+        isMatter: isFrontOrBackMatter(heading) || paragraphs.length <= 2 && isFrontOrBackMatter(m.href.split('/').pop() || ''),
+      });
     }
   }
-  if (paragraphs.length === 0) throw new Error('No readable text found in EPUB');
+  if (epubChapters.length === 0) throw new Error('No readable text found in EPUB');
 
+  const audioChapters = (book && Array.isArray(book.chapters) ? book.chapters : []).filter((c) => (c.end_ms || 0) > (c.start_ms || 0));
+
+  if (audioChapters.length > 0) {
+    const usedEpub = new Set();
+    let matchedCount = 0;
+
+    // Tier 1: Normalized title/number match per audio chapter
+    const mapping = audioChapters.map((ac) => {
+      if (isFrontOrBackMatter(ac.title)) return null;
+      const aKey = normalizeChapterKey(ac.title, book?.title || '');
+      let bestIdx = -1;
+      let bestScore = 0;
+      for (let i = 0; i < epubChapters.length; i++) {
+        if (usedEpub.has(i) || epubChapters[i].isMatter) continue;
+        const sc = Math.max(
+          chapterMatchScore(aKey, epubChapters[i].normKey),
+          chapterMatchScore(aKey, epubChapters[i].hrefKey)
+        );
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx >= 0 && bestScore >= 40) {
+        usedEpub.add(bestIdx);
+        matchedCount++;
+        return bestIdx;
+      }
+      return null;
+    });
+
+    // Tier 2: Content-only sequential order fallback if title matching found < 2 chapters
+    if (matchedCount < 2) {
+      const storyAudio = audioChapters.map((ac, i) => ({ ac, i })).filter((x) => !isFrontOrBackMatter(x.ac.title));
+      const storyEpub = epubChapters.map((ec, i) => ({ ec, i })).filter((x) => !x.ec.isMatter);
+      const count = Math.min(storyAudio.length, storyEpub.length);
+      if (count >= 1) {
+        for (let k = 0; k < count; k++) {
+          mapping[storyAudio[k].i] = storyEpub[k].i;
+        }
+        matchedCount = count;
+      }
+    }
+
+    if (matchedCount > 0) {
+      const chapterCues = [];
+      for (let i = 0; i < audioChapters.length; i++) {
+        const ac = audioChapters[i];
+        const eIdx = mapping[i];
+        if (eIdx === null || eIdx === undefined) continue;
+        const distributed = distributeParagraphsOverRange(epubChapters[eIdx].paragraphs, ac.start_ms, ac.end_ms);
+        chapterCues.push(...distributed);
+      }
+      if (chapterCues.length > 0) {
+        return { cues: chapterCues.sort((a, b) => a.startMs - b.startMs), mode: `chapter (${matchedCount} matched)` };
+      }
+    }
+  }
+
+  // Tier 3: Whole-book proportional fallback
+  const flatParagraphs = epubChapters.flatMap((c) => c.paragraphs);
   const totalMs = Math.max(
     (book && book.durationMs) || 0,
     Number.isFinite(ui.audio.duration) ? Math.round(ui.audio.duration * 1000) : 0,
-    paragraphs.length * 4000
+    flatParagraphs.length * 4000
   );
-  const totalChars = paragraphs.reduce((acc, s) => acc + s.length, 0) || 1;
-  let cursorMs = 0;
-  for (const text of paragraphs) {
-    const durMs = Math.max(800, Math.round((text.length / totalChars) * totalMs));
-    cues.push({ startMs: cursorMs, endMs: cursorMs + durMs, text });
-    cursorMs += durMs;
-  }
-  return { cues, mode: 'proportional' };
+  return { cues: distributeParagraphsOverRange(flatParagraphs, 0, totalMs), mode: 'proportional' };
 }
 
 async function attachTranscriptToActiveBook(file) {
@@ -1037,7 +1157,9 @@ async function attachTranscriptToActiveBook(file) {
       setToast(
         mode === 'smil'
           ? `Attached ${cues.length} exact SMIL-synced lines from ${file.name}`
-          : `Attached ${cues.length} EPUB paragraphs (approximate scroll sync)`,
+          : mode.startsWith('chapter')
+            ? `Attached ${cues.length} EPUB lines with per-${mode} sync`
+            : `Attached ${cues.length} EPUB paragraphs (whole-book scroll sync)`,
         'ok'
       );
       return;
