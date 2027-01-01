@@ -166,6 +166,25 @@
                 <span>Skip Silence<small>Speeds through quiet gaps</small></span>
                 <input id="skipSilenceToggle" type="checkbox">
               </label>
+              <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:0.82rem;">
+                <span>Skip step</span>
+                <select id="skipIntervalSelect" class="select" style="width:auto;padding:4px 6px;font-size:0.78rem;">
+                  <option value="10,10">−10s / +10s</option>
+                  <option value="15,30" selected>−15s / +30s</option>
+                  <option value="30,30">−30s / +30s</option>
+                  <option value="30,60">−30s / +60s</option>
+                </select>
+              </label>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:0.82rem;">
+                <span>Accent</span>
+                <div class="accent-swatches" id="accentSwatches">
+                  <button type="button" class="accent-swatch active" data-accent="crimson" style="background:#e85d4a;" title="Crimson"></button>
+                  <button type="button" class="accent-swatch" data-accent="amber" style="background:#f0a03a;" title="Amber"></button>
+                  <button type="button" class="accent-swatch" data-accent="emerald" style="background:#38b87c;" title="Emerald"></button>
+                  <button type="button" class="accent-swatch" data-accent="ocean" style="background:#4aa3f0;" title="Ocean"></button>
+                  <button type="button" class="accent-swatch" data-accent="violet" style="background:#9b7bf5;" title="Violet"></button>
+                </div>
+              </div>
               <hr style="border:0;border-top:1px solid var(--border);margin:2px 0;">
               <button id="openFreeFlowBtn" class="btn btn-sm" type="button" style="width:100%;">📖 Open Free-Flow Reader</button>
             </div>

@@ -128,6 +128,8 @@ const ui = {
   smartRewindToggle: $('smartRewindToggle'),
   voiceBoostToggle: $('voiceBoostToggle'),
   skipSilenceToggle: $('skipSilenceToggle'),
+  skipIntervalSelect: $('skipIntervalSelect'),
+  accentSwatches: $('accentSwatches'),
   statHours: $('statHours'),
   statStreak: $('statStreak'),
   statFinished: $('statFinished'),
@@ -192,6 +194,11 @@ const state = {
   wakeLock: null,
   searchMatches: [],
   searchMatchIdx: -1,
+  skipBackSec: Number(localStorage.getItem('bb_skip_back') || 15),
+  skipFwdSec: Number(localStorage.getItem('bb_skip_fwd') || 30),
+  accent: localStorage.getItem('bb_accent') || 'crimson',
+  preloadedTrack: null, // { bookId, trackIdx, url }
+  preloadInFlight: false,
   smartRewind: localStorage.getItem('bb_smart_rewind') !== '0',
   voiceBoost: localStorage.getItem('bb_voice_boost') === '1',
   skipSilence: localStorage.getItem('bb_skip_silence') === '1',
@@ -2696,7 +2703,12 @@ async function loadMultiTrack(book, trackIdx, localSec = 0, autoPlay = false) {
   }
 
   let src = null;
-  if (track.opfsPath) {
+  if (state.preloadedTrack && state.preloadedTrack.bookId === book.id && state.preloadedTrack.trackIdx === trackIdx) {
+    src = state.preloadedTrack.url;
+    state.activeObjectUrl = src;
+    state.preloadedTrack = null;
+  }
+  if (!src && track.opfsPath) {
     const f = await readOpfsPath(track.opfsPath);
     if (f) {
       state.activeObjectUrl = URL.createObjectURL(f);
@@ -3588,8 +3600,54 @@ ui.audio.addEventListener('timeupdate', () => {
     ui.sleepSelect.value = '0';
     setToast('Sleep timer finished.');
   }
+  maybePreloadNextTrack();
   persistPosition(false);
 });
+
+async function maybePreloadNextTrack() {
+  const book = getActiveBook();
+  if (!book || book.format !== 'mp3-multi' || !Array.isArray(book.tracks)) return;
+  const nextIdx = state.activeTrackIdx + 1;
+  if (nextIdx >= book.tracks.length) return;
+  const dur = ui.audio.duration || 0;
+  const cur = ui.audio.currentTime || 0;
+  if (!Number.isFinite(dur) || dur <= 0 || dur - cur > 20) return;
+  if (state.preloadInFlight) return;
+  if (state.preloadedTrack && state.preloadedTrack.bookId === book.id && state.preloadedTrack.trackIdx === nextIdx) return;
+
+  state.preloadInFlight = true;
+  try {
+    const nextTrack = book.tracks[nextIdx];
+    let file = null;
+    if (nextTrack.opfsPath) {
+      file = await readOpfsPath(nextTrack.opfsPath);
+    } else if (book.isRemoteZip && nextTrack.zipEntry) {
+      const reader = makeUrlReader(book.zipUrl, book.zipTotalBytes);
+      file = await readZipEntryFromReader(reader, nextTrack.zipEntry);
+      try {
+        nextTrack.opfsPath = await saveTrackToOpfs(book.id, nextIdx, file);
+        await idbPut(STORE_BOOKS, book);
+      } catch {}
+    } else if (book.zeroCopyFolder && nextTrack.fileName) {
+      file = await readFromZeroCopyHandle(book, nextTrack.fileName);
+    } else {
+      const tr = state.transientMultiFiles.get(book.id);
+      if (tr && tr[nextIdx]) file = tr[nextIdx];
+    }
+    if (file) {
+      if (state.preloadedTrack && state.preloadedTrack.url) {
+        URL.revokeObjectURL(state.preloadedTrack.url);
+      }
+      state.preloadedTrack = {
+        bookId: book.id,
+        trackIdx: nextIdx,
+        url: URL.createObjectURL(file),
+      };
+    }
+  } catch {} finally {
+    state.preloadInFlight = false;
+  }
+}
 
 async function persistPosition(force) {
   const book = getActiveBook();
@@ -3618,8 +3676,50 @@ ui.audio.addEventListener('ended', () => {
   }
 });
 
-ui.back15Btn.addEventListener('click', () => { ui.audio.currentTime = Math.max(0, (ui.audio.currentTime || 0) - 15); });
-ui.fwd30Btn.addEventListener('click', () => { ui.audio.currentTime = (ui.audio.currentTime || 0) + 30; });
+function applySkipLabels() {
+  const b = state.skipBackSec;
+  const f = state.skipFwdSec;
+  ui.back15Btn.textContent = `-${b}`;
+  ui.back15Btn.title = `Back ${b}s (←)`;
+  ui.fwd30Btn.textContent = `+${f}`;
+  ui.fwd30Btn.title = `Forward ${f}s (→)`;
+  ui.miniBack15Btn.textContent = `−${b}`;
+  ui.miniBack15Btn.title = `Back ${b}s`;
+  ui.miniFwd30Btn.textContent = `+${f}`;
+  ui.miniFwd30Btn.title = `Forward ${f}s`;
+  if (ui.skipIntervalSelect) ui.skipIntervalSelect.value = `${b},${f}`;
+}
+
+function applyAccent(name) {
+  const safe = ['crimson', 'amber', 'emerald', 'ocean', 'violet'].includes(name) ? name : 'crimson';
+  state.accent = safe;
+  document.documentElement.dataset.accent = safe;
+  localStorage.setItem('bb_accent', safe);
+  document.querySelectorAll('.accent-swatch').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.accent === safe);
+  });
+}
+
+applySkipLabels();
+applyAccent(state.accent);
+
+ui.skipIntervalSelect?.addEventListener('change', () => {
+  const [b, f] = ui.skipIntervalSelect.value.split(',').map(Number);
+  if (b > 0 && f > 0) {
+    state.skipBackSec = b;
+    state.skipFwdSec = f;
+    localStorage.setItem('bb_skip_back', String(b));
+    localStorage.setItem('bb_skip_fwd', String(f));
+    applySkipLabels();
+  }
+});
+
+ui.accentSwatches?.querySelectorAll('.accent-swatch').forEach((btn) => {
+  btn.addEventListener('click', () => applyAccent(btn.dataset.accent));
+});
+
+ui.back15Btn.addEventListener('click', () => { ui.audio.currentTime = Math.max(0, (ui.audio.currentTime || 0) - state.skipBackSec); });
+ui.fwd30Btn.addEventListener('click', () => { ui.audio.currentTime = (ui.audio.currentTime || 0) + state.skipFwdSec; });
 
 ui.prevChBtn.addEventListener('click', () => {
   const book = getActiveBook();
@@ -4090,5 +4190,21 @@ async function requestPersistentStorage() {
     renderLibraryGrid();
     ui.libraryOverlay.classList.remove('hidden');
     setBottomNavActive('library');
+  }
+
+  // OS File Handler launchQueue (installed desktop PWA "Open with TheBloodBook")
+  if ('launchQueue' in window && typeof window.launchQueue.setConsumer === 'function') {
+    window.launchQueue.setConsumer(async (launchParams) => {
+      if (!launchParams || !Array.isArray(launchParams.files) || launchParams.files.length === 0) return;
+      const files = [];
+      for (const h of launchParams.files) {
+        try { files.push(await h.getFile()); } catch {}
+      }
+      if (files.length > 0) {
+        ui.libraryOverlay.classList.add('hidden');
+        setBottomNavActive('player');
+        await handleSelectedFiles(files);
+      }
+    });
   }
 })();

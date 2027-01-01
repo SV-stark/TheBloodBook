@@ -16,5 +16,16 @@
       "type": "image/svg+xml",
       "purpose": "any maskable"
     }
+  ],
+  "file_handlers": [
+    {
+      "action": "./player.html",
+      "accept": {
+        "audio/mp4": [".m4b", ".m4a"],
+        "audio/mpeg": [".mp3"],
+        "application/zip": [".zip"],
+        "application/epub+zip": [".epub"]
+      }
+    }
   ]
 }

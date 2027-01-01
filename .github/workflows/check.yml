@@ -34,3 +34,48 @@ jobs:
             if (!WebAssembly.validate(b)) { throw new Error('Invalid WebAssembly binary'); }
             console.log('Valid bloodbook.wasm:', b.length, 'bytes');
           "
+
+      - name: Smoke test bloodbook.wasm exports
+        run: |
+          node -e "
+            const fs = require('fs');
+            (async () => {
+              const bytes = fs.readFileSync('docs/bloodbook.wasm');
+              const { instance } = await WebAssembly.instantiate(bytes, {});
+              const e = instance.exports;
+              if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
+              const dec = new TextDecoder();
+
+              function callJson(fn, input) {
+                const inPtr = e.blood_alloc(input.length, 16) >>> 0;
+                new Uint8Array(e.memory.buffer, inPtr, input.length).set(input);
+                const outPtr = e.blood_alloc(4096, 16) >>> 0;
+                const n = e[fn](inPtr, input.length, outPtr, 4096) >>> 0;
+                const str = dec.decode(new Uint8Array(e.memory.buffer, outPtr, n));
+                e.blood_free(outPtr, 4096);
+                e.blood_free(inPtr, input.length);
+                return JSON.parse(str);
+              }
+
+              // 1. bb_parse_atom_header
+              const atomHdr = new Uint8Array([0,0,0,32, 102,116,121,112, 105,115,111,109, 0,0,0,0]);
+              const atom = callJson('bb_parse_atom_header', atomHdr);
+              if (atom.type !== 'ftyp' || atom.size !== 32) throw new Error('atom header failed: ' + JSON.stringify(atom));
+
+              // 2. bb_parse_mp3_duration (MPEG-1 L3 128kbps CBR, 1,600,000 B -> 100,000 ms)
+              const mp3 = new Uint8Array(64);
+              mp3[0] = 255; mp3[1] = 251; mp3[2] = 144; mp3[3] = 0;
+              const inPtr = e.blood_alloc(mp3.length, 16) >>> 0;
+              new Uint8Array(e.memory.buffer, inPtr, mp3.length).set(mp3);
+              const ms = e.bb_parse_mp3_duration(inPtr, mp3.length, 1600000, 0) >>> 0;
+              e.blood_free(inPtr, mp3.length);
+              if (ms !== 100000) throw new Error('mp3 duration failed: ' + ms);
+
+              // 3. bb_parse_id3 (TIT2 = 'Hi')
+              const id3 = new Uint8Array([73,68,51,3,0,0,0,0,0,13, 84,73,84,50,0,0,0,3,0,0, 3,72,105]);
+              const meta = callJson('bb_parse_id3', id3);
+              if (meta.title !== 'Hi' || meta.format !== 'mp3') throw new Error('id3 failed: ' + JSON.stringify(meta));
+
+              console.log('Wasm smoke tests passed:', { atom, ms, title: meta.title });
+            })();
+          "
