@@ -12,7 +12,7 @@
   <p>
     <a href="https://github.com/SV-stark/TheBloodBook/actions/workflows/check.yml"><img src="https://github.com/SV-stark/TheBloodBook/actions/workflows/check.yml/badge.svg" alt="Check PWA &amp; Wasm"></a>
     <a href="https://github.com/SV-stark/TheBloodBook/actions/workflows/pages.yml"><img src="https://github.com/SV-stark/TheBloodBook/actions/workflows/pages.yml/badge.svg" alt="Deploy GitHub Pages"></a>
-    <img src="https://img.shields.io/badge/wasm_core-~52_KB-e85d4a" alt="Wasm core size">
+    <img src="https://img.shields.io/badge/wasm_core-~62_KB-e85d4a" alt="Wasm core size">
     <img src="https://img.shields.io/badge/PWA-offline_ready-38b87c" alt="PWA offline ready">
     <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License">
   </p>
@@ -20,17 +20,19 @@
 
 ---
 
-TheBloodBook runs entirely inside your browser with **zero server uploads, zero backend dependencies, and zero tracking**. Inspired by local-first readers like [Flow](https://www.flowoss.com/), it pairs a **~52 KB Blood WebAssembly** parser with a zero-framework Progressive Web App hosted directly from `/docs`.
+TheBloodBook runs entirely inside your browser with **zero server uploads, zero backend dependencies, and zero tracking**. Inspired by local-first readers like [Flow](https://www.flowoss.com/), it pairs a **~62 KB Blood WebAssembly** parser with a zero-framework Progressive Web App hosted directly from `/docs`.
 
 ## Features
 
 - **Local-First & Private** — Open local `.m4b`, `.mp3`, or `.zip` archives via drag-and-drop or file picker, or link a folder directly without copying on Chromium desktop (`showDirectoryPicker`). Audio never leaves your device.
-- **Full Chapter & Metadata Support (in Blood Wasm)** — Parses MP4/M4B (`mvhd`, `ilst`, `covr`), **Nero `chpl` chapters**, **QuickTime `chap` / `text` / `sbtl` chapter tracks**, MP3 **ID3v2.3/2.4** tags (`TIT2`, `TPE1`, `TALB`, `TYER`/`TDRC`, `APIC`, **`CHAP`**), and **Xing / Info / VBRI / CBR MP3 durations**.
-- **Multi-File MP3 & ZIP Audiobooks** — Drop multiple `.mp3` files to auto-group them (natural sort) as a single book with per-book OPFS folders, or open local/remote **`.zip`** archives (zero-dependency EOCD tail parsing + `STORE` / native `DecompressionStream('deflate-raw')`) and **`.m3u`/`.m3u8`** playlists.
-- **Resumable HTTP Range URLs** — Paste any CORS-enabled `206 Partial Content` URL (`.m4b`, `.mp3`, or `.zip`) to stream or lazily fetch one track at a time, parse `moov`/ZIP headers via byte ranges, and pause/resume offline caching into **OPFS** using `Range` + `If-Range` (`ETag`).
-- **Library Grid View & Listening Stats** — Full-screen cover-art shelf with a **Continue Listening** row, daily **streak / total hours / finished** stats, live search, source filters (`All`, `OPFS Offline`, `URL`, `Local`, `Finished`), sorting, and one-click deletion (cleans up IndexedDB + OPFS).
+- **Full Chapter, Metadata & Lyrics Parsing (in Blood Wasm)** — Parses MP4/M4B (`mvhd`, `ilst`, `covr`), **Nero `chpl` chapters**, **QuickTime `chap` / `text` / `sbtl` chapter tracks**, MP3 **ID3v2.3/2.4** tags (`TIT2`, `TPE1`, `TALB`, `TYER`/`TDRC`, `APIC`, **`CHAP`**, **`SYLT`/`USLT`**), and **Xing / Info / VBRI / CBR MP3 durations**.
+- **YouTube Music-Style Live Transcript & EPUB Immersion Reading** — Tap the cover art to toggle auto-scrolling synced text from inbuilt MP3 `SYLT`/`USLT` frames or attached **`.srt` / `.vtt` / `.lrc` / `.epub`** files. Supports exact **EPUB3 Media Overlays (`.smil`)**, **3-tier per-chapter proportional sync**, and a **custom chapter mapping modal** with sequential auto-fill.
+- **Free-Flow Reader Mode** — Full-screen distraction-free reading with **Dark / AMOLED / Sepia / Paper** themes, **in-book full-text search** (`↑`/`↓` match navigation), **Screen Wake Lock**, font sizing, saved scroll position, **one-tap quote highlights** into Bookmarks, and a sticky **bottom mini play/pause ribbon**.
+- **Multi-File MP3 & ZIP Audiobooks** — Drop multiple `.mp3` files to auto-group them (natural sort) with per-book OPFS folders, or open local/remote **`.zip`** archives (zero-dependency EOCD tail parsing + `STORE` / native `DecompressionStream('deflate-raw')`) and **`.m3u`/`.m3u8`** playlists.
+- **Resumable HTTP Range URLs** — Paste any CORS-enabled `206 Partial Content` URL (`.m4b`, `.mp3`, or `.zip`) to stream or lazily fetch one track at a time, parse `moov`/ZIP headers via byte ranges (with **concurrency-6 parallel QuickTime chapter fetching**), and pause/resume offline caching into **OPFS** using `Range` + `If-Range` (`ETag`).
+- **Library Grid, Collections & Metadata Editor** — Opens directly to the **Library Grid** when launched as an installed PWA. Includes a **Continue Listening** shelf, daily **streak / total hours / finished** stats, dynamic **Series/Tag shelves**, live search, source filters, sorting, one-click delete, and a **metadata & custom cover art editor** (`✎`).
 - **Audio FX & Precision Playback** — Dual book-wide and chapter/track scrubbers, custom speed popover (`0.50×`–`4.00×`, `0.05×` step, `preservesPitch = true`), **Smart Auto-Rewind** (3–8s after pause ≥1m), **Voice Boost** (compressor + vocal gain), **Skip Silence**, `−15s` / `+30s` skip, sleep timer (fixed or end of chapter/track), keyboard shortcuts, and **Media Session API**.
-- **Bookmarks, Backups & Opt-in Sync** — Save timestamped notes tied to chapters, export/import portable JSON backups, or connect your own **Dropbox (OAuth 2.0 PKCE)** or **Google Drive (`drive.appdata`)** credentials to sync *only* the tiny JSON state across devices.
+- **Bookmarks, Backups & Opt-in Sync** — Save timestamped notes and quote highlights, export/import portable JSON backups, or connect your own **Dropbox (OAuth 2.0 PKCE)** or **Google Drive (`drive.appdata`)** credentials with merge summaries and opt-in **auto-sync on pause**.
 - **Adaptive Multi-Device PWA** — Responsive layout tailored for desktop, tablet, and Android phones with stale-while-revalidate Service Worker caching and `navigator.storage.persist()`.
 
 ### Device-Adaptive Layout
@@ -62,7 +64,7 @@ One unified byte-range adapter feeds local files, cached OPFS files, and remote 
 | `bb_parse_atom_header` | Reads 32-bit and 64-bit extended MP4 box headers (`type`, `size`, `header_len`). |
 | `bb_parse_moov` | Parses `mvhd`, `ilst` tags, `covr` cover art slice, Nero `chpl` chapters, and QuickTime `chap` sample ranges (`chap_track`). |
 | `bb_decode_qt_text` | Decodes UTF-8 and UTF-16 QuickTime chapter title samples from `mdat`. |
-| `bb_parse_id3` | Parses MP3 ID3v2.3/2.4 metadata frames, `CHAP` chapters (sorted), and embedded `APIC` artwork slices. |
+| `bb_parse_id3` | Parses MP3 ID3v2.3/2.4 metadata frames, `CHAP` chapters (sorted), `SYLT`/`USLT` lyrics, and embedded `APIC` artwork slices. |
 | `bb_parse_mp3_duration` | Computes MP3 duration (ms) from Xing/Info VBR, VBRI, or CBR headers without decoding audio. |
 
 Memory is transferred across the boundary via `blood_alloc` / `blood_free` on Wasm linear memory.
@@ -84,7 +86,7 @@ docs/                    # GitHub Pages root (landing page + installable PWA)
   player.html            # Web audiobook player
   app.js                 # Host shim (byte ranges, OPFS, IndexedDB, Media Session, UI)
   styles.css             # Responsive dark-editorial stylesheet (zero frameworks)
-  bloodbook.wasm         # Compiled Blood WebAssembly (~52 KB)
+  bloodbook.wasm         # Compiled Blood WebAssembly (~62 KB)
   sw.js                  # Offline Service Worker (stale-while-revalidate)
   manifest.webmanifest   # Web App Manifest
   icon.svg               # Vector app icon
@@ -156,7 +158,7 @@ To support client-side chapter parsing and resumable OPFS offline downloads, rem
 - **DRM-free files only:** Standard `.m4b`, `.mp3`, and 32-bit `.zip` archives are supported; encrypted formats (e.g., Audible `.aax`) and ZIP64 (>4 GB) are not supported yet.
 - **CarPlay & Android Auto:** Audio playback, track metadata, cover art, and steering-wheel controls work over Bluetooth/USB via Media Session API. Full browsable in-dash app templates are restricted by Apple and Google to native apps.
 - **Browser storage limits:** OPFS handles large audiobooks well on desktop Chromium/Firefox and Android Chrome (with `storage.persist()`). iOS Safari may evict cached site storage unless installed to the Home Screen.
-- **Sequential QuickTime chapter fetches:** Nero `chpl` chapters require zero extra requests after loading `moov`. QuickTime `chap` tracks currently fetch one tiny HTTP Range request per chapter sample.
+- **QuickTime chapter fetches:** Nero `chpl` chapters require zero extra requests after loading `moov`. QuickTime `chap` tracks fetch chapter titles from `mdat` in parallel (concurrency 6).
 
 ---
 
