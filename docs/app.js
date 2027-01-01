@@ -9,7 +9,6 @@ const STORE_BOOKMARKS = 'bookmarks';
 const $ = (id) => document.getElementById(id);
 
 const ui = {
-  wasmStatus: $('wasmStatus'),
   installBtn: $('installBtn'),
   leftPane: $('leftPane'),
   rightPane: $('rightPane'),
@@ -151,10 +150,8 @@ async function loadWasm() {
     const e = instance.exports;
     if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
     state.wasm = e;
-    ui.wasmStatus.textContent = `bloodbook.wasm ready (${Math.round(bytes.byteLength / 1024)} KB)`;
   } catch (err) {
     console.error('Wasm load failed:', err);
-    ui.wasmStatus.textContent = 'wasm load failed';
     setToast(`Failed to load bloodbook.wasm: ${err.message}`, 'error');
   }
 }
