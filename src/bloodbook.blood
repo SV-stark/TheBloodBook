@@ -21,6 +21,11 @@ pub struct ChapSample {
     end_ms: u64,
 }
 
+pub struct LyricCue {
+    start_ms: u64,
+    text: str,
+}
+
 pub struct CoverRef {
     found: bool,
     offset: u64,
@@ -39,6 +44,7 @@ pub struct BookMeta {
     cover: CoverRef,
     chapters: Vec<Chapter>,
     chap_samples: Vec<ChapSample>,
+    lyrics: Vec<LyricCue>,
 }
 
 fn read_u16_be(b: [u8], off: u64) -> u64 {
@@ -209,6 +215,18 @@ fn encode_book_json(meta: BookMeta) -> std.bytes.Bytes {
         out.push_byte(125)
         k = k + 1
     }
+    out.push_str("],\"lyrics\":[")
+    let li: u64 = 0
+    while li < meta.lyrics.len() {
+        if li > 0 { out.push_byte(44) }
+        let lc = meta.lyrics.get_cloned(li) ?? LyricCue { start_ms: 0, text: "" }
+        out.push_str("{\"start_ms\":")
+        out.push_u64(lc.start_ms)
+        out.push_str(",\"text\":")
+        push_json_escaped(mut out, lc.text)
+        out.push_byte(125)
+        li = li + 1
+    }
     out.push_str("]}")
     out
 }
@@ -225,6 +243,7 @@ fn empty_meta(fmt: str) -> BookMeta {
         cover: CoverRef { found: false, offset: 0, length: 0, mime: "" },
         chapters: [],
         chap_samples: [],
+        lyrics: [],
     }
 }
 
@@ -889,6 +908,96 @@ pub fn parse_id3_bytes(b: [u8]) -> BookMeta {
                     start_ms: start_ms,
                     end_ms: end_ms,
                 })
+            }
+        } else if match_tag4(b, p, 83, 89, 76, 84) { // 'SYLT' synchronized lyrics
+            // enc(1) + lang(3) + ts_fmt(1) + content_type(1) + desc(null-term) + entries
+            if body_start + 7 < body_end {
+                let enc = b[body_start]
+                let ts_fmt = b[body_start + 4]
+                let desc_start = body_start + 6
+                let is_u16 = enc == 1 || enc == 2
+                let ep = desc_start
+                if is_u16 {
+                    while ep + 1 < body_end {
+                        if b[ep] == 0 && b[ep + 1] == 0 {
+                            ep = ep + 2
+                            break
+                        }
+                        ep = ep + 2
+                    }
+                } else {
+                    let nul = find_null_byte(b, desc_start, body_end)
+                    ep = if nul < body_end { nul + 1 } else { body_end }
+                }
+                let cues: Vec<LyricCue> = []
+                while ep < body_end {
+                    let txt_start = ep
+                    let txt_end = ep
+                    if is_u16 {
+                        while txt_end + 1 < body_end {
+                            if b[txt_end] == 0 && b[txt_end + 1] == 0 { break }
+                            txt_end = txt_end + 2
+                        }
+                        ep = txt_end + 2
+                    } else {
+                        txt_end = find_null_byte(b, txt_start, body_end)
+                        ep = if txt_end < body_end { txt_end + 1 } else { body_end }
+                    }
+                    if ep + 4 > body_end { break }
+                    let raw_ts = read_u32_be(b, ep)
+                    ep = ep + 4
+                    // ts_fmt == 2 means milliseconds (standard); skip non-ms formats safely or keep raw
+                    let start_ms = if ts_fmt == 2 { raw_ts } else { raw_ts }
+                    // Build encoded buffer so decode_id3_text_frame handles UTF-8 / Latin-1 / UTF-16
+                    let tmp = std.bytes.Bytes.with_capacity(1 + (txt_end - txt_start))
+                    tmp.push_byte(enc)
+                    tmp.push_bytes(b[txt_start..txt_end])
+                    let line = decode_id3_text_frame(tmp.view_of(), 0, tmp.len()).trim()
+                    if !line.is_empty() {
+                        cues.push(LyricCue { start_ms: start_ms, text: line })
+                    }
+                }
+                if !cues.is_empty() {
+                    meta.lyrics = cues
+                }
+            }
+        } else if match_tag4(b, p, 85, 83, 76, 84) && meta.lyrics.is_empty() { // 'USLT' unsynchronized lyrics
+            // enc(1) + lang(3) + desc(null-term) + lyrics text
+            if body_start + 5 < body_end {
+                let enc = b[body_start]
+                let is_u16 = enc == 1 || enc == 2
+                let tp = body_start + 4
+                if is_u16 {
+                    while tp + 1 < body_end {
+                        if b[tp] == 0 && b[tp + 1] == 0 {
+                            tp = tp + 2
+                            break
+                        }
+                        tp = tp + 2
+                    }
+                } else {
+                    let nul = find_null_byte(b, tp, body_end)
+                    tp = if nul < body_end { nul + 1 } else { body_end }
+                }
+                if tp < body_end {
+                    let tmp = std.bytes.Bytes.with_capacity(1 + (body_end - tp))
+                    tmp.push_byte(enc)
+                    tmp.push_bytes(b[tp..body_end])
+                    let full = decode_id3_text_frame(tmp.view_of(), 0, tmp.len())
+                    let lines = full.lines()
+                    let cues: Vec<LyricCue> = []
+                    let li: u64 = 0
+                    while li < lines.len() {
+                        let ln = lines[li].trim()
+                        if !ln.is_empty() {
+                            cues.push(LyricCue { start_ms: 0, text: ln })
+                        }
+                        li = li + 1
+                    }
+                    if !cues.is_empty() {
+                        meta.lyrics = cues
+                    }
+                }
             }
         } else if match_tag4(b, p, 65, 80, 73, 67) && !meta.cover.found { // 'APIC'
             if body_start + 4 < body_end {

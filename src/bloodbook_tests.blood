@@ -249,3 +249,45 @@ test "parse mp3 cbr duration fallback" {
     let ms = parse_mp3_duration_ms(f.view_of(), 1600000)
     assert ms == 100000
 }
+
+test "parse id3v2.3 sylt synchronized lyrics" {
+    let sylt = std.bytes.Bytes.new()
+    sylt.push_byte(3) // UTF-8
+    sylt.push_str("eng")
+    sylt.push_byte(2) // milliseconds
+    sylt.push_byte(1) // lyrics
+    sylt.push_byte(0) // empty description terminator
+    sylt.push_str("Hello world")
+    sylt.push_byte(0)
+    sylt.push_u32_be(1200)
+    sylt.push_str("Second line")
+    sylt.push_byte(0)
+    sylt.push_u32_be(4500)
+
+    let frames = std.bytes.Bytes.new()
+    frames.push_str("SYLT")
+    frames.push_u32_be(sylt.len().to_u32())
+    frames.push_u16_be(0)
+    frames.push_bytes(sylt.view_of())
+
+    let sz = frames.len()
+    let tag = std.bytes.Bytes.new()
+    tag.push_str("ID3")
+    tag.push_byte(3)
+    tag.push_byte(0)
+    tag.push_byte(0)
+    tag.push_byte(((sz >> 21) & 127).to_u8())
+    tag.push_byte(((sz >> 14) & 127).to_u8())
+    tag.push_byte(((sz >> 7) & 127).to_u8())
+    tag.push_byte((sz & 127).to_u8())
+    tag.push_bytes(frames.view_of())
+
+    let parsed = parse_id3_bytes(tag.view_of())
+    assert parsed.lyrics.len() == 2
+    let l0 = parsed.lyrics.get_cloned(0) ?? LyricCue { start_ms: 0, text: "" }
+    let l1 = parsed.lyrics.get_cloned(1) ?? LyricCue { start_ms: 0, text: "" }
+    assert l0.start_ms == 1200
+    assert l0.text == "Hello world"
+    assert l1.start_ms == 4500
+    assert l1.text == "Second line"
+}
