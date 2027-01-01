@@ -78,6 +78,10 @@ const ui = {
   bookmarkForm: $('bookmarkForm'),
   bookmarkNote: $('bookmarkNote'),
   bookmarkList: $('bookmarkList'),
+  navPlayer: $('navPlayer'),
+  navLibrary: $('navLibrary'),
+  navChapters: $('navChapters'),
+  navBookmarks: $('navBookmarks'),
   audio: $('audio'),
 };
 
@@ -782,6 +786,7 @@ function renderLibraryGrid() {
     card.addEventListener('click', () => {
       selectBook(b.id);
       ui.libraryOverlay.classList.add('hidden');
+      setBottomNavActive('player');
     });
     ui.libraryGrid.append(card);
   }
@@ -1189,7 +1194,10 @@ ui.openGridBtn.addEventListener('click', () => {
   renderLibraryGrid();
   ui.libraryOverlay.classList.remove('hidden');
 });
-ui.closeGridBtn.addEventListener('click', () => ui.libraryOverlay.classList.add('hidden'));
+ui.closeGridBtn.addEventListener('click', () => {
+  ui.libraryOverlay.classList.add('hidden');
+  setBottomNavActive('player');
+});
 ui.gridAddFileBtn.addEventListener('click', () => ui.fileInput.click());
 ui.gridSearch.addEventListener('input', renderLibraryGrid);
 ui.gridSort.addEventListener('change', renderLibraryGrid);
@@ -1312,11 +1320,81 @@ ui.importInput.addEventListener('change', async () => {
   ui.importInput.value = '';
 });
 
-// Mobile drawers
-ui.openLeftBtn.addEventListener('click', () => ui.leftPane.classList.add('open'));
-ui.closeLeftBtn.addEventListener('click', () => ui.leftPane.classList.remove('open'));
-ui.openRightBtn.addEventListener('click', () => ui.rightPane.classList.add('open'));
-ui.closeRightBtn.addEventListener('click', () => ui.rightPane.classList.remove('open'));
+// Mobile drawers & Android Phone bottom navigation
+function setBottomNavActive(tab) {
+  const map = {
+    player: ui.navPlayer,
+    library: ui.navLibrary,
+    chapters: ui.navChapters,
+    bookmarks: ui.navBookmarks,
+  };
+  Object.entries(map).forEach(([k, btn]) => {
+    if (btn) btn.classList.toggle('active', k === tab);
+  });
+}
+
+function closeAllOverlays() {
+  ui.leftPane.classList.remove('open');
+  ui.rightPane.classList.remove('open');
+  ui.libraryOverlay.classList.add('hidden');
+  ui.speedPopover.classList.add('hidden');
+  setBottomNavActive('player');
+}
+
+function pushOverlayHistory(name) {
+  if (window.matchMedia('(max-width: 1024px)').matches) {
+    history.pushState({ bloodbookOverlay: name }, '');
+  }
+}
+
+window.addEventListener('popstate', () => {
+  closeAllOverlays();
+});
+
+ui.openLeftBtn.addEventListener('click', () => {
+  ui.leftPane.classList.add('open');
+  pushOverlayHistory('left');
+});
+ui.closeLeftBtn.addEventListener('click', () => {
+  ui.leftPane.classList.remove('open');
+  setBottomNavActive('player');
+});
+ui.openRightBtn.addEventListener('click', () => {
+  ui.rightPane.classList.add('open');
+  pushOverlayHistory('right');
+});
+ui.closeRightBtn.addEventListener('click', () => {
+  ui.rightPane.classList.remove('open');
+  setBottomNavActive('player');
+});
+
+ui.navPlayer?.addEventListener('click', () => {
+  closeAllOverlays();
+});
+ui.navLibrary?.addEventListener('click', () => {
+  ui.rightPane.classList.remove('open');
+  ui.leftPane.classList.remove('open');
+  renderLibraryGrid();
+  ui.libraryOverlay.classList.remove('hidden');
+  setBottomNavActive('library');
+  pushOverlayHistory('grid');
+});
+ui.navChapters?.addEventListener('click', () => {
+  ui.libraryOverlay.classList.add('hidden');
+  ui.leftPane.classList.remove('open');
+  ui.tabChapters.click();
+  ui.rightPane.classList.add('open');
+  setBottomNavActive('chapters');
+  pushOverlayHistory('chapters');
+});
+ui.navBookmarks?.addEventListener('click', () => {
+  ui.libraryOverlay.classList.add('hidden');
+  ui.leftPane.classList.remove('open');
+  ui.tabBookmarks.click();
+  ui.rightPane.classList.add('open');
+  setBottomNavActive('bookmarks');
+  pushOverlayHistory('bookmarks');
+});
 
 // Keyboard shortcuts
 window.addEventListener('keydown', (e) => {
@@ -1355,8 +1433,19 @@ ui.installBtn.addEventListener('click', async () => {
   ui.installBtn.classList.add('hidden');
 });
 
+// Request persistent OPFS storage on Android/Chromium so offline books aren't evicted
+async function requestPersistentStorage() {
+  try {
+    if (navigator.storage && typeof navigator.storage.persist === 'function') {
+      const already = await navigator.storage.persisted?.();
+      if (!already) await navigator.storage.persist();
+    }
+  } catch {}
+}
+
 // ---------------- Boot ----------------
 (async function init() {
+  requestPersistentStorage();
   state.db = await openDb();
   state.books = (await idbAll(STORE_BOOKS)).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
   state.bookmarks = await idbAll(STORE_BOOKMARKS);

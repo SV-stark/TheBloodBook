@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>TheBloodBook Player</title>
   <meta name="description" content="Play local M4B/MP3 audiobooks or resumable URLs privately in your browser with Blood WebAssembly.">
   <meta name="theme-color" content="#0d0f14">
@@ -221,6 +221,26 @@
       <div class="empty-state">No books in your library yet.</div>
     </div>
   </section>
+
+  <!-- Mobile Bottom Navigation (Android Phone PWA) -->
+  <nav id="bottomNav" class="bottom-nav" aria-label="Primary">
+    <button id="navPlayer" class="bottom-nav-btn active" type="button">
+      <span class="bn-icon">🎧</span>
+      <span>Player</span>
+    </button>
+    <button id="navLibrary" class="bottom-nav-btn" type="button">
+      <span class="bn-icon">📚</span>
+      <span>Library</span>
+    </button>
+    <button id="navChapters" class="bottom-nav-btn" type="button">
+      <span class="bn-icon">☰</span>
+      <span>Chapters</span>
+    </button>
+    <button id="navBookmarks" class="bottom-nav-btn" type="button">
+      <span class="bn-icon">🔖</span>
+      <span>Notes</span>
+    </button>
+  </nav>
 
   <script type="module" src="./app.js"></script>
 </body>
