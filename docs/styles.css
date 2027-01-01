@@ -1682,7 +1682,14 @@ input[type="range"].range::-moz-range-thumb {
   }
 }
 
-/* Tablet: 2-pane split (player + chapters/bookmarks) */
+/* Cross-platform native app feel (iOS/iPadOS Safari + Android Chrome + Desktop) */
+button, .pill-btn, .tab-btn, .chapter-item, .book-item, .grid-card {
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Tablet: 2-pane split (Android Tablet & iPad portrait/landscape) */
 @media (min-width: 681px) and (max-width: 1024px) {
   .hero {
     grid-template-columns: 1fr;
@@ -1692,7 +1699,15 @@ input[type="range"].range::-moz-range-thumb {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .app-shell {
-    grid-template-columns: minmax(0, 1fr) 290px;
+    grid-template-columns: minmax(0, 1fr) 300px;
+  }
+  .stage {
+    padding: calc(14px + env(safe-area-inset-top, 0px)) 20px calc(18px + env(safe-area-inset-bottom, 0px)) calc(18px + env(safe-area-inset-left, 0px));
+  }
+  .pane-right {
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
   }
   .pane:not(.pane-right) {
     display: none;
@@ -1701,9 +1716,15 @@ input[type="range"].range::-moz-range-thumb {
     z-index: 45;
     background: var(--bg-elev);
     border: 0;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
   }
   .pane:not(.pane-right).open {
     display: flex;
+  }
+  .library-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
   }
   .mobile-toggles {
     display: flex;
@@ -1713,8 +1734,12 @@ input[type="range"].range::-moz-range-thumb {
   }
 }
 
-/* Android Phone / Narrow Mobile */
+/* Mobile (iPhone & Android Phone) */
 @media (max-width: 680px) {
+  /* Prevent iOS Safari auto-zoom when focusing inputs */
+  .input, .textarea, .select {
+    font-size: 16px;
+  }
   .hero {
     grid-template-columns: 1fr;
     padding-top: 28px;
@@ -1731,6 +1756,7 @@ input[type="range"].range::-moz-range-thumb {
     position: fixed;
     inset: 0;
     bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    padding-top: env(safe-area-inset-top, 0px);
     z-index: 45;
     background: var(--bg-elev);
     border: 0;

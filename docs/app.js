@@ -4041,6 +4041,20 @@ ui.installBtn.addEventListener('click', async () => {
   ui.installBtn.classList.add('hidden');
 });
 
+// Progressive platform tagging (desktop / tablet / phone + ios / android)
+function applyPlatformClasses() {
+  const w = window.innerWidth;
+  const device = w <= 680 ? 'phone' : w <= 1024 ? 'tablet' : 'desktop';
+  const ua = navigator.userAgent || '';
+  const isIpadOS = navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
+  const os = /iPhone|iPad|iPod/i.test(ua) || isIpadOS ? 'ios' : /Android/i.test(ua) ? 'android' : 'other';
+  document.documentElement.dataset.device = device;
+  document.documentElement.dataset.os = os;
+  document.documentElement.dataset.standalone = window.matchMedia('(display-mode: standalone)').matches ? '1' : '0';
+}
+applyPlatformClasses();
+window.addEventListener('resize', applyPlatformClasses);
+
 // Request persistent OPFS storage on Android/Chromium so offline books aren't evicted
 async function requestPersistentStorage() {
   try {
