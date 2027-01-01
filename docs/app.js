@@ -1308,6 +1308,14 @@ async function addUrlBook(rawUrl, startDownload = false) {
     }
     return;
   }
+  if (/\.zip(\?|$)/i.test(url)) {
+    try {
+      await addRemoteZipUrl(url);
+    } catch (err) {
+      setToast(`Remote ZIP failed (needs CORS + 206 Range): ${err.message}`, 'error');
+    }
+    return;
+  }
   setToast('Probing URL for Range & CORS support…');
   try {
     const probeRes = await fetch(url, { headers: { Range: 'bytes=0-31' } });
@@ -1822,6 +1830,41 @@ async function loadMultiTrack(book, trackIdx, localSec = 0, autoPlay = false) {
       src = state.activeObjectUrl;
     }
   }
+  if (!src && book.isRemoteZip && track.zipEntry) {
+    try {
+      setToast(`Fetching track ${trackIdx + 1}/${tracks.length} from remote ZIP (${fmtBytes(track.zipEntry.compSize)})…`);
+      const reader = makeUrlReader(book.zipUrl, book.zipTotalBytes);
+      const extracted = await readZipEntryFromReader(reader, track.zipEntry);
+      if (trackIdx === 0 && !book.coverBlob) {
+        try {
+          const parsed = await parseBookFromReader(makeFileReader(extracted), extracted.name);
+          if (parsed.coverBlob) {
+            book.coverBlob = parsed.coverBlob;
+            if (parsed.parsed?.album) book.title = parsed.parsed.album;
+            if (parsed.parsed?.author) book.author = parsed.parsed.author;
+            state.activeCoverUrl = URL.createObjectURL(book.coverBlob);
+            ui.coverFrame.innerHTML = '';
+            const img = document.createElement('img');
+            img.src = state.activeCoverUrl;
+            img.alt = book.title;
+            ui.coverFrame.append(img);
+            ui.nowTitle.textContent = book.title;
+            ui.nowAuthor.textContent = book.author || '';
+          }
+        } catch {}
+      }
+      try {
+        track.opfsPath = await saveTrackToOpfs(book.id, trackIdx, extracted);
+      } catch {}
+      await idbPut(STORE_BOOKS, book);
+      state.activeObjectUrl = URL.createObjectURL(extracted);
+      src = state.activeObjectUrl;
+      setToast(`Ready: ${track.title}`, 'ok');
+    } catch (err) {
+      setToast(`Failed to fetch ZIP track: ${err.message}`, 'error');
+      return;
+    }
+  }
   if (!src && track.url) {
     src = track.url;
   }
@@ -2015,11 +2058,11 @@ function syncProgressUI() {
 }
 
 // ---------------- Event Wiring ----------------
-// ---------------- Local ZIP Archive Extractor (STORE + native DEFLATE) ----------------
-async function extractZipEntries(zipFile) {
-  const tailLen = Math.min(zipFile.size, 65557);
-  const tailStart = zipFile.size - tailLen;
-  const tail = new Uint8Array(await zipFile.slice(tailStart, zipFile.size).arrayBuffer());
+// ---------------- ZIP Archive Extractor (local File & remote HTTP Range URL) ----------------
+async function extractZipEntriesFromReader(reader) {
+  const tailLen = Math.min(reader.size, 65557);
+  const tailStart = reader.size - tailLen;
+  const tail = await reader.read(tailStart, reader.size - 1);
   const tailDv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
 
   // Locate End of Central Directory (0x06054b50)
@@ -2038,7 +2081,7 @@ async function extractZipEntries(zipFile) {
     throw new Error('ZIP64 archives are not supported yet');
   }
 
-  const cd = new Uint8Array(await zipFile.slice(cdOffset, cdOffset + cdSize).arrayBuffer());
+  const cd = await reader.read(cdOffset, cdOffset + cdSize - 1);
   const cdDv = new DataView(cd.buffer, cd.byteOffset, cd.byteLength);
   const entries = [];
   let p = 0;
@@ -2063,8 +2106,8 @@ async function extractZipEntries(zipFile) {
   return entries;
 }
 
-async function readZipEntryFile(zipFile, entry) {
-  const lh = new Uint8Array(await zipFile.slice(entry.localHeaderOff, entry.localHeaderOff + 30).arrayBuffer());
+async function readZipEntryFromReader(reader, entry) {
+  const lh = await reader.read(entry.localHeaderOff, entry.localHeaderOff + 29);
   const lhDv = new DataView(lh.buffer, lh.byteOffset, lh.byteLength);
   if (lhDv.getUint32(0, true) !== 0x04034b50) {
     throw new Error(`Corrupt ZIP entry header: ${entry.name}`);
@@ -2072,23 +2115,106 @@ async function readZipEntryFile(zipFile, entry) {
   const nameLen = lhDv.getUint16(26, true);
   const extraLen = lhDv.getUint16(28, true);
   const dataStart = entry.localHeaderOff + 30 + nameLen + extraLen;
-  const rawSlice = zipFile.slice(dataStart, dataStart + entry.compSize);
+  const rawBytes = await reader.read(dataStart, dataStart + entry.compSize - 1);
   const baseName = entry.name.split('/').pop() || entry.name;
   const mime = /\.mp3$/i.test(baseName) ? 'audio/mpeg' : 'audio/mp4';
 
   if (entry.method === 0) {
-    // STORE (uncompressed — standard for MP3/M4B zips)
-    return new File([rawSlice], baseName, { type: mime });
+    return new File([rawBytes], baseName, { type: mime });
   }
   if (entry.method === 8) {
     if (typeof DecompressionStream === 'undefined') {
       throw new Error('This browser does not support DecompressionStream for DEFLATE ZIP entries');
     }
-    const stream = rawSlice.stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    const stream = new Blob([rawBytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
     const blob = await new Response(stream).blob();
     return new File([blob], baseName, { type: mime });
   }
   throw new Error(`Unsupported ZIP compression method (${entry.method}) for ${baseName}`);
+}
+
+async function extractZipEntries(zipFile) {
+  return extractZipEntriesFromReader(makeFileReader(zipFile));
+}
+
+async function readZipEntryFile(zipFile, entry) {
+  return readZipEntryFromReader(makeFileReader(zipFile), entry);
+}
+
+async function addRemoteZipUrl(url) {
+  setToast('Probing remote ZIP for Range & CORS support…');
+  const probeRes = await fetch(url, { headers: { Range: 'bytes=0-31' } });
+  if (probeRes.status !== 206) {
+    throw new Error(`Server must return 206 Partial Content for remote ZIP (got HTTP ${probeRes.status})`);
+  }
+  const cr = probeRes.headers.get('content-range') || '';
+  const m = cr.match(/\/(\d+)$/);
+  const totalBytes = m ? Number(m[1]) : 0;
+  if (!totalBytes) throw new Error('Missing total size in Content-Range header');
+
+  const reader = makeUrlReader(url, totalBytes);
+  const entries = await extractZipEntriesFromReader(reader);
+  if (entries.length === 0) throw new Error('No .mp3 or .m4b files found inside the remote ZIP');
+  entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+  const u = new URL(url);
+  const bookTitle = cleanFileName(decodeURIComponent(u.pathname.split('/').pop() || 'Remote ZIP Book').replace(/\.zip$/i, ''));
+  const mp3s = entries.filter((e) => /\.mp3$/i.test(e.name));
+  const useEntries = mp3s.length > 0 ? mp3s : entries;
+  const id = makeId();
+
+  const tracks = useEntries.map((entry, i) => {
+    const baseName = entry.name.split('/').pop() || entry.name;
+    return {
+      index: i,
+      title: cleanFileName(baseName),
+      fileName: baseName,
+      url: null,
+      opfsPath: null,
+      zipEntry: entry,
+      durationMs: 0,
+      startMs: 0,
+      endMs: 0,
+    };
+  });
+
+  const book = {
+    id,
+    source: 'url',
+    isRemoteZip: true,
+    zipUrl: url,
+    zipTotalBytes: totalBytes,
+    opfsDir: id,
+    opfsName: null,
+    fileName: `${bookTitle}.zip`,
+    url,
+    etag: probeRes.headers.get('etag') || '',
+    supportsRange: true,
+    totalBytes,
+    bytesDownloaded: 0,
+    offlineReady: false,
+    format: 'mp3-multi',
+    title: bookTitle,
+    author: '',
+    album: '',
+    narrator: '',
+    year: '',
+    durationMs: 0,
+    tracks,
+    chapters: [],
+    coverBlob: null,
+    positionSec: 0,
+    activeTrackIdx: 0,
+    playbackRate: 1,
+    addedAt: Date.now(),
+  };
+
+  rebuildMultiChapters(book);
+  await idbPut(STORE_BOOKS, book);
+  state.books.unshift(book);
+  renderLibrary();
+  await selectBook(book.id);
+  setToast(`Indexed remote ZIP "${book.title}" · ${tracks.length} tracks (fetches 1 track at a time)`, 'ok');
 }
 
 async function addLocalZipFile(zipFile) {
