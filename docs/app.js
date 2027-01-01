@@ -2,9 +2,11 @@
 // Zero server uploads: local File.slice() + OPFS + optional CORS HTTP Range URLs.
 
 const DB_NAME = 'thebloodbook-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_BOOKS = 'books';
 const STORE_BOOKMARKS = 'bookmarks';
+const STORE_STATS = 'stats';
+const STORE_HANDLES = 'handles';
 
 const $ = (id) => document.getElementById(id);
 
@@ -18,12 +20,21 @@ const ui = {
   closeRightBtn: $('closeRightBtn'),
   dropZone: $('dropZone'),
   pickFileBtn: $('pickFileBtn'),
+  pickFolderBtn: $('pickFolderBtn'),
   fileInput: $('fileInput'),
   toggleUrlBtn: $('toggleUrlBtn'),
   urlForm: $('urlForm'),
   urlInput: $('urlInput'),
   saveOfflineToggle: $('saveOfflineToggle'),
   libraryList: $('libraryList'),
+  openSyncBtn: $('openSyncBtn'),
+  syncModal: $('syncModal'),
+  closeSyncBtn: $('closeSyncBtn'),
+  dbxAppKey: $('dbxAppKey'),
+  syncStatusText: $('syncStatusText'),
+  dbxConnectBtn: $('dbxConnectBtn'),
+  dbxSyncNowBtn: $('dbxSyncNowBtn'),
+  dbxDisconnectBtn: $('dbxDisconnectBtn'),
   exportStateBtn: $('exportStateBtn'),
   importStateBtn: $('importStateBtn'),
   importInput: $('importInput'),
@@ -60,6 +71,16 @@ const ui = {
   speedPlusBtn: $('speedPlusBtn'),
   speedInput: $('speedInput'),
   speedSlider: $('speedSlider'),
+  fxBtn: $('fxBtn'),
+  fxPopover: $('fxPopover'),
+  smartRewindToggle: $('smartRewindToggle'),
+  voiceBoostToggle: $('voiceBoostToggle'),
+  skipSilenceToggle: $('skipSilenceToggle'),
+  statHours: $('statHours'),
+  statStreak: $('statStreak'),
+  statFinished: $('statFinished'),
+  continueRow: $('continueRow'),
+  continueScroll: $('continueScroll'),
   sleepSelect: $('sleepSelect'),
   volumeRange: $('volumeRange'),
   offlineBox: $('offlineBox'),
@@ -103,6 +124,21 @@ const state = {
   isSeekingChapter: false,
   gridFilter: 'all',
   transientMultiFiles: new Map(), // bookId -> File[] (when OPFS unavailable)
+  dirHandles: new Map(), // bookId -> FileSystemDirectoryHandle
+  stats: [], // [{ date: 'YYYY-MM-DD', seconds }]
+  pausedAt: null,
+  lastTickAt: 0,
+  userSpeed: 1,
+  smartRewind: localStorage.getItem('bb_smart_rewind') !== '0',
+  voiceBoost: localStorage.getItem('bb_voice_boost') === '1',
+  skipSilence: localStorage.getItem('bb_skip_silence') === '1',
+  audioCtx: null,
+  audioSource: null,
+  compressor: null,
+  boostGain: null,
+  analyser: null,
+  silenceActive: false,
+  silenceRaf: null,
 };
 
 // ---------------- Helpers ----------------
@@ -217,6 +253,453 @@ function callWasmText(fnName, inputBytes, initialOutCap = 1024) {
     return '';
   } finally {
     e.blood_free(inPtr, inLen);
+  }
+}
+
+function parseMp3DurationWasm(headerBytes, totalFileSize) {
+  const e = state.wasm;
+  if (!e || typeof e.bb_parse_mp3_duration !== 'function' || !headerBytes || headerBytes.byteLength < 4) return 0;
+  const inLen = headerBytes.byteLength;
+  const inPtr = e.blood_alloc(inLen, 16) >>> 0;
+  if (!inPtr) return 0;
+  try {
+    new Uint8Array(e.memory.buffer, inPtr, inLen).set(headerBytes);
+    const lo = totalFileSize >>> 0;
+    const hi = Math.floor(totalFileSize / 4294967296) >>> 0;
+    return e.bb_parse_mp3_duration(inPtr, inLen, lo, hi) >>> 0;
+  } finally {
+    e.blood_free(inPtr, inLen);
+  }
+}
+
+async function getMp3DurationFast(file) {
+  try {
+    const headLen = Math.min(file.size, 512 * 1024);
+    const head = new Uint8Array(await file.slice(0, headLen).arrayBuffer());
+    const ms = parseMp3DurationWasm(head, file.size);
+    if (ms > 0) return ms;
+  } catch {}
+  return await probeAudioDurationMs(file);
+}
+
+// ---------------- Web Audio FX (Voice Boost + Skip Silence) ----------------
+function ensureAudioGraph() {
+  if (state.audioCtx) {
+    if (state.audioCtx.state === 'suspended') state.audioCtx.resume().catch(() => {});
+    return;
+  }
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+  const ctx = new AudioCtx();
+  const src = ctx.createMediaElementSource(ui.audio);
+  const comp = ctx.createDynamicsCompressor();
+  comp.threshold.value = -24;
+  comp.knee.value = 18;
+  comp.ratio.value = 4;
+  comp.attack.value = 0.005;
+  comp.release.value = 0.18;
+  const gain = ctx.createGain();
+  gain.gain.value = 1.0;
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 512;
+
+  src.connect(comp);
+  comp.connect(gain);
+  gain.connect(analyser);
+  analyser.connect(ctx.destination);
+
+  state.audioCtx = ctx;
+  state.audioSource = src;
+  state.compressor = comp;
+  state.boostGain = gain;
+  state.analyser = analyser;
+}
+
+function updateAudioFx() {
+  if (state.voiceBoost || state.skipSilence) {
+    ensureAudioGraph();
+  }
+  if (state.boostGain && state.compressor) {
+    state.boostGain.gain.value = state.voiceBoost ? 1.58 : 1.0;
+    state.compressor.ratio.value = state.voiceBoost ? 4 : 1;
+  }
+  if (state.skipSilence && !state.silenceRaf) {
+    const buf = new Float32Array(512);
+    const tick = () => {
+      if (!state.skipSilence) {
+        state.silenceRaf = null;
+        if (state.silenceActive) {
+          state.silenceActive = false;
+          ui.audio.playbackRate = state.userSpeed || 1;
+        }
+        return;
+      }
+      if (!ui.audio.paused && state.analyser) {
+        state.analyser.getFloatTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+        const rms = Math.sqrt(sum / buf.length);
+        const quiet = rms < 0.012;
+        if (quiet && !state.silenceActive) {
+          state.silenceActive = true;
+          ui.audio.playbackRate = Math.min(4.0, Math.max(2.4, (state.userSpeed || 1) * 1.9));
+        } else if (!quiet && state.silenceActive) {
+          state.silenceActive = false;
+          ui.audio.playbackRate = state.userSpeed || 1;
+        }
+      }
+      state.silenceRaf = requestAnimationFrame(tick);
+    };
+    state.silenceRaf = requestAnimationFrame(tick);
+  }
+}
+
+// ---------------- Listening Stats ----------------
+function todayKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+async function recordListeningSeconds(deltaSec) {
+  if (deltaSec <= 0 || deltaSec > 10) return;
+  const key = todayKey();
+  let row = state.stats.find((s) => s.date === key);
+  if (!row) {
+    row = { date: key, seconds: 0 };
+    state.stats.push(row);
+  }
+  row.seconds += deltaSec;
+  await idbPut(STORE_STATS, row);
+}
+
+function computeStatsSummary() {
+  const totalSec = state.stats.reduce((acc, s) => acc + (s.seconds || 0), 0);
+  const byDate = new Set(state.stats.filter((s) => (s.seconds || 0) >= 60).map((s) => s.date));
+  let streak = 0;
+  const d = new Date();
+  for (let i = 0; i < 3650; i++) {
+    const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    if (byDate.has(k)) {
+      streak++;
+      d.setDate(d.getDate() - 1);
+    } else if (i === 0) {
+      d.setDate(d.getDate() - 1);
+    } else {
+      break;
+    }
+  }
+  const finished = state.books.filter((b) => getBookProgressPct(b) >= 98).length;
+  return { hours: (totalSec / 3600).toFixed(1), streak, finished };
+}
+
+// ---------------- Zero-Copy Desktop Folder Mode ----------------
+async function addLocalFolderZeroCopy() {
+  if (!('showDirectoryPicker' in window)) {
+    setToast('Folder mode requires Chromium desktop (Chrome/Edge/Brave).', 'error');
+    return;
+  }
+  try {
+    const dirHandle = await window.showDirectoryPicker({ mode: 'read' });
+    const files = [];
+    for await (const [name, handle] of dirHandle.entries()) {
+      if (handle.kind === 'file' && /\.(m4b|mp3|m4a|mp4)$/i.test(name)) {
+        const f = await handle.getFile();
+        files.push({ name, file: f, handle });
+      }
+    }
+    files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+    if (files.length === 0) {
+      setToast('No .m4b or .mp3 files found in that folder.', 'error');
+      return;
+    }
+    const id = makeId();
+    const mp3s = files.filter((x) => /\.mp3$/i.test(x.name));
+    if (mp3s.length > 1) {
+      const firstParsed = await parseBookFromReader(makeFileReader(mp3s[0].file), mp3s[0].name);
+      const meta0 = firstParsed.parsed || {};
+      const tracks = [];
+      let totalBytes = 0;
+      for (let i = 0; i < mp3s.length; i++) {
+        const item = mp3s[i];
+        totalBytes += item.file.size;
+        const durationMs = await getMp3DurationFast(item.file);
+        let tMeta = null;
+        try { tMeta = (await parseBookFromReader(makeFileReader(item.file), item.name)).parsed; } catch {}
+        tracks.push({
+          index: i,
+          title: (tMeta && tMeta.title) || cleanFileName(item.name),
+          fileName: item.name,
+          url: null,
+          opfsPath: null,
+          handleRef: item.name,
+          durationMs,
+          startMs: 0,
+          endMs: 0,
+        });
+      }
+      const book = {
+        id,
+        source: 'local',
+        zeroCopyFolder: true,
+        folderName: dirHandle.name,
+        opfsDir: null,
+        opfsName: null,
+        fileName: mp3s[0].name,
+        url: null,
+        etag: '',
+        totalBytes,
+        bytesDownloaded: 0,
+        offlineReady: false,
+        format: 'mp3-multi',
+        title: meta0.album || dirHandle.name,
+        author: meta0.author || '',
+        album: meta0.album || '',
+        narrator: meta0.narrator || '',
+        year: meta0.year || '',
+        durationMs: 0,
+        tracks,
+        chapters: [],
+        coverBlob: firstParsed.coverBlob || null,
+        positionSec: 0,
+        activeTrackIdx: 0,
+        playbackRate: 1,
+        addedAt: Date.now(),
+      };
+      rebuildMultiChapters(book);
+      await idbPut(STORE_HANDLES, { id, handle: dirHandle });
+      state.dirHandles.set(id, dirHandle);
+      await idbPut(STORE_BOOKS, book);
+      state.books.unshift(book);
+      renderLibrary();
+      await selectBook(book.id);
+      setToast(`Linked folder "${dirHandle.name}" (zero-copy, ${tracks.length} tracks)`, 'ok');
+    } else {
+      const target = files[0];
+      const { parsed, coverBlob } = await parseBookFromReader(makeFileReader(target.file), target.name);
+      const book = {
+        id,
+        source: 'local',
+        zeroCopyFolder: true,
+        folderName: dirHandle.name,
+        opfsName: null,
+        fileName: target.name,
+        url: null,
+        etag: '',
+        totalBytes: target.file.size,
+        bytesDownloaded: 0,
+        offlineReady: false,
+        format: parsed.format || 'm4b',
+        title: parsed.title || cleanFileName(target.name),
+        author: parsed.author || '',
+        album: parsed.album || '',
+        narrator: parsed.narrator || '',
+        year: parsed.year || '',
+        durationMs: parsed.duration_ms || 0,
+        chapters: parsed.chapters || [],
+        coverBlob,
+        positionSec: 0,
+        playbackRate: 1,
+        addedAt: Date.now(),
+      };
+      await idbPut(STORE_HANDLES, { id, handle: dirHandle });
+      state.dirHandles.set(id, dirHandle);
+      await idbPut(STORE_BOOKS, book);
+      state.books.unshift(book);
+      renderLibrary();
+      await selectBook(book.id, target.file);
+      setToast(`Linked "${book.title}" (zero-copy from folder)`, 'ok');
+    }
+  } catch (err) {
+    if (err.name !== 'AbortError') setToast(`Folder error: ${err.message}`, 'error');
+  }
+}
+
+async function readFromZeroCopyHandle(book, fileName) {
+  let dirHandle = state.dirHandles.get(book.id);
+  if (!dirHandle) {
+    try {
+      const all = await idbAll(STORE_HANDLES);
+      const hit = all.find((h) => h.id === book.id);
+      if (hit && hit.handle) {
+        dirHandle = hit.handle;
+        state.dirHandles.set(book.id, dirHandle);
+      }
+    } catch {}
+  }
+  if (!dirHandle) return null;
+  try {
+    const perm = await dirHandle.queryPermission({ mode: 'read' });
+    if (perm !== 'granted') {
+      const req = await dirHandle.requestPermission({ mode: 'read' });
+      if (req !== 'granted') return null;
+    }
+    const fh = await dirHandle.getFileHandle(fileName);
+    return await fh.getFile();
+  } catch {
+    return null;
+  }
+}
+
+// ---------------- Opt-in Dropbox PKCE Sync (JSON state only) ----------------
+const DBX_SYNC_PATH = '/thebloodbook-sync.json';
+const DBX_REDIRECT = `${window.location.origin}${window.location.pathname}`;
+
+function randomCodeVerifier() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function sha256Base64Url(input) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  return btoa(String.fromCharCode(...new Uint8Array(digest))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function getDbxState() {
+  return {
+    appKey: localStorage.getItem('bb_dbx_app_key') || '',
+    token: localStorage.getItem('bb_dbx_token') || '',
+  };
+}
+
+function refreshSyncUI() {
+  const { appKey, token } = getDbxState();
+  ui.dbxAppKey.value = appKey;
+  if (token) {
+    ui.syncStatusText.textContent = 'Connected to Dropbox (syncs JSON state only).';
+    ui.dbxConnectBtn.classList.add('hidden');
+    ui.dbxSyncNowBtn.classList.remove('hidden');
+    ui.dbxDisconnectBtn.classList.remove('hidden');
+  } else {
+    ui.syncStatusText.textContent = 'Not connected.';
+    ui.dbxConnectBtn.classList.remove('hidden');
+    ui.dbxSyncNowBtn.classList.add('hidden');
+    ui.dbxDisconnectBtn.classList.add('hidden');
+  }
+}
+
+async function startDropboxPkce() {
+  const appKey = ui.dbxAppKey.value.trim();
+  if (!appKey) {
+    ui.syncStatusText.textContent = 'Enter your Dropbox App Key first.';
+    return;
+  }
+  localStorage.setItem('bb_dbx_app_key', appKey);
+  const verifier = randomCodeVerifier();
+  const challenge = await sha256Base64Url(verifier);
+  sessionStorage.setItem('bb_dbx_verifier', verifier);
+  const authUrl = `https://www.dropbox.com/oauth2/authorize?client_id=${encodeURIComponent(appKey)}&response_type=code&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&redirect_uri=${encodeURIComponent(DBX_REDIRECT)}`;
+  window.location.href = authUrl;
+}
+
+async function finishDropboxPkceIfPresent() {
+  const params = new URLSearchParams(window.location.search);
+  const code = params.get('code');
+  const verifier = sessionStorage.getItem('bb_dbx_verifier');
+  const appKey = localStorage.getItem('bb_dbx_app_key');
+  if (!code || !verifier || !appKey) return;
+  try {
+    const body = new URLSearchParams({
+      code,
+      grant_type: 'authorization_code',
+      client_id: appKey,
+      code_verifier: verifier,
+      redirect_uri: DBX_REDIRECT,
+    });
+    const res = await fetch('https://api.dropboxapi.com/oauth2/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (data.access_token) {
+      localStorage.setItem('bb_dbx_token', data.access_token);
+      sessionStorage.removeItem('bb_dbx_verifier');
+      params.delete('code');
+      const clean = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+      history.replaceState({}, '', clean);
+      setToast('Connected to Dropbox!', 'ok');
+      refreshSyncUI();
+      await runDropboxSync();
+    }
+  } catch (err) {
+    setToast(`Dropbox auth failed: ${err.message}`, 'error');
+  }
+}
+
+async function runDropboxSync() {
+  const { token } = getDbxState();
+  if (!token) return;
+  ui.syncStatusText.textContent = 'Syncing JSON state…';
+  try {
+    // 1. Download remote state (ignore 409 path/not_found)
+    let remote = null;
+    const dlRes = await fetch('https://content.dropboxapi.com/2/files/download', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Dropbox-API-Arg': JSON.stringify({ path: DBX_SYNC_PATH }),
+      },
+    });
+    if (dlRes.ok) {
+      remote = await dlRes.json();
+    }
+    // 2. Merge remote -> local (max position, union bookmarks, max daily seconds)
+    if (remote) {
+      const bmMap = new Map(state.bookmarks.map((x) => [x.id, x]));
+      for (const rbm of remote.bookmarks || []) {
+        if (!bmMap.has(rbm.id)) {
+          bmMap.set(rbm.id, rbm);
+          await idbPut(STORE_BOOKMARKS, rbm);
+        }
+      }
+      state.bookmarks = Array.from(bmMap.values());
+
+      for (const rb of remote.books || []) {
+        const local = state.books.find((b) => b.title === rb.title && (b.author || '') === (rb.author || ''));
+        if (local && (rb.positionSec || 0) > (local.positionSec || 0)) {
+          local.positionSec = rb.positionSec;
+          if (typeof rb.playbackRate === 'number') local.playbackRate = rb.playbackRate;
+          await idbPut(STORE_BOOKS, local);
+        }
+      }
+
+      const stMap = new Map(state.stats.map((s) => [s.date, s]));
+      for (const rs of remote.stats || []) {
+        const cur = stMap.get(rs.date);
+        if (!cur || (rs.seconds || 0) > (cur.seconds || 0)) {
+          stMap.set(rs.date, rs);
+          await idbPut(STORE_STATS, rs);
+        }
+      }
+      state.stats = Array.from(stMap.values());
+    }
+
+    // 3. Upload merged compact JSON state
+    const payload = {
+      updatedAt: new Date().toISOString(),
+      books: state.books.map(({ coverBlob, ...rest }) => rest),
+      bookmarks: state.bookmarks,
+      stats: state.stats,
+    };
+    const upRes = await fetch('https://content.dropboxapi.com/2/files/upload', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/octet-stream',
+        'Dropbox-API-Arg': JSON.stringify({ path: DBX_SYNC_PATH, mode: 'overwrite', mute: true }),
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!upRes.ok) throw new Error(`Upload HTTP ${upRes.status}`);
+    ui.syncStatusText.textContent = `Synced at ${new Date().toLocaleTimeString()}`;
+    renderLibrary();
+    renderBookmarks();
+    setToast('Dropbox sync complete.', 'ok');
+  } catch (err) {
+    ui.syncStatusText.textContent = `Sync error: ${err.message}`;
+    setToast(`Dropbox sync error: ${err.message}`, 'error');
   }
 }
 
@@ -350,6 +833,12 @@ function openDb() {
       }
       if (!db.objectStoreNames.contains(STORE_BOOKMARKS)) {
         db.createObjectStore(STORE_BOOKMARKS, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_STATS)) {
+        db.createObjectStore(STORE_STATS, { keyPath: 'date' });
+      }
+      if (!db.objectStoreNames.contains(STORE_HANDLES)) {
+        db.createObjectStore(STORE_HANDLES, { keyPath: 'id' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -678,7 +1167,7 @@ async function addMultiMp3Files(fileList) {
         const res = await parseBookFromReader(makeFileReader(f), f.name);
         tMeta = res.parsed;
       } catch {}
-      const durationMs = await probeAudioDurationMs(f);
+      const durationMs = await getMp3DurationFast(f);
       let opfsPath = null;
       try {
         opfsPath = await saveTrackToOpfs(id, i, f);
@@ -963,15 +1452,65 @@ function renderLibraryGrid() {
   const sort = ui.gridSort?.value || 'recent';
 
   let list = state.books.filter((b) => {
+    const pct = getBookProgressPct(b);
     if (filter === 'opfs' && !b.offlineReady) return false;
     if (filter === 'url' && b.source !== 'url') return false;
     if (filter === 'local' && b.source !== 'local') return false;
+    if (filter === 'finished' && pct < 98) return false;
     if (q) {
       const hay = `${b.title || ''} ${b.author || ''}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
+
+  // Update listening stats strip
+  const summary = computeStatsSummary();
+  if (ui.statHours) ui.statHours.textContent = `${summary.hours}h`;
+  if (ui.statStreak) ui.statStreak.textContent = `${summary.streak}d`;
+  if (ui.statFinished) ui.statFinished.textContent = String(summary.finished);
+
+  // Update Continue Listening shelf
+  const inProgress = state.books
+    .filter((b) => {
+      const p = getBookProgressPct(b);
+      return p > 0 && p < 98;
+    })
+    .slice(0, 6);
+  if (ui.continueRow && ui.continueScroll) {
+    if (inProgress.length > 0 && !q && filter === 'all') {
+      ui.continueRow.classList.remove('hidden');
+      ui.continueScroll.innerHTML = '';
+      for (const b of inProgress) {
+        const chip = document.createElement('div');
+        chip.className = 'book-item';
+        const thumb = document.createElement(b.coverBlob ? 'img' : 'div');
+        thumb.className = 'book-thumb';
+        if (b.coverBlob) {
+          const url = URL.createObjectURL(b.coverBlob);
+          thumb.src = url;
+          thumb.alt = b.title;
+          thumb.onload = () => URL.revokeObjectURL(url);
+        } else {
+          thumb.textContent = b.format.startsWith('mp3') ? '🎵' : '🎧';
+        }
+        const meta = document.createElement('div');
+        meta.className = 'book-meta';
+        const pct = getBookProgressPct(b);
+        meta.innerHTML = `<div class="book-title"></div><div class="book-sub">${pct}% complete</div><div class="mini-progress" style="margin-top:4px;"><span style="width:${pct}%"></span></div>`;
+        meta.querySelector('.book-title').textContent = b.title;
+        chip.append(thumb, meta);
+        chip.addEventListener('click', () => {
+          selectBook(b.id);
+          ui.libraryOverlay.classList.add('hidden');
+          setBottomNavActive('player');
+        });
+        ui.continueScroll.append(chip);
+      }
+    } else {
+      ui.continueRow.classList.add('hidden');
+    }
+  }
 
   if (sort === 'title') {
     list = list.slice().sort((a, b) => (a.title || '').localeCompare(b.title || ''));
@@ -1051,6 +1590,8 @@ async function deleteBook(bookId) {
   if (book.opfsDir) await removeOpfsDir(book.opfsDir);
   if (book.opfsName) await removeOpfsFile(book.opfsName);
   state.transientMultiFiles.delete(bookId);
+  state.dirHandles.delete(bookId);
+  await idbDelete(STORE_HANDLES, bookId);
   await idbDelete(STORE_BOOKS, bookId);
   for (const bm of state.bookmarks.filter((x) => x.bookId === bookId)) {
     await idbDelete(STORE_BOOKMARKS, bm.id);
@@ -1075,7 +1616,10 @@ async function deleteBook(bookId) {
 
 function applySpeed(rawRate, save = true) {
   const clamped = Math.max(0.5, Math.min(4.0, Math.round(Number(rawRate || 1) * 20) / 20));
-  ui.audio.playbackRate = clamped;
+  state.userSpeed = clamped;
+  if (!state.silenceActive) {
+    ui.audio.playbackRate = clamped;
+  }
   ui.audio.preservesPitch = true;
   const label = `${clamped.toFixed(2)}×`;
   ui.speedBtn.textContent = label;
@@ -1264,6 +1808,13 @@ async function loadMultiTrack(book, trackIdx, localSec = 0, autoPlay = false) {
       src = state.activeObjectUrl;
     }
   }
+  if (!src && book.zeroCopyFolder && track.fileName) {
+    const f = await readFromZeroCopyHandle(book, track.fileName);
+    if (f) {
+      state.activeObjectUrl = URL.createObjectURL(f);
+      src = state.activeObjectUrl;
+    }
+  }
   if (!src) {
     const transient = state.transientMultiFiles.get(book.id);
     if (transient && transient[trackIdx]) {
@@ -1347,6 +1898,13 @@ async function selectBook(bookId, transientFile = null) {
     const file = await readOpfsFile(book.opfsName);
     if (file) {
       state.activeObjectUrl = URL.createObjectURL(file);
+      src = state.activeObjectUrl;
+    }
+  }
+  if (!src && book.zeroCopyFolder && book.fileName) {
+    const f = await readFromZeroCopyHandle(book, book.fileName);
+    if (f) {
+      state.activeObjectUrl = URL.createObjectURL(f);
       src = state.activeObjectUrl;
     }
   }
@@ -1499,13 +2057,42 @@ ui.urlForm.addEventListener('submit', async (e) => {
 
 ui.playBtn.addEventListener('click', () => {
   if (!ui.audio.src) return;
-  if (ui.audio.paused) ui.audio.play().catch((err) => setToast(err.message, 'error'));
-  else ui.audio.pause();
+  if (ui.audio.paused) {
+    // Smart Auto-Rewind on Resume: rewind 3-8s if paused for >= 60s
+    if (state.smartRewind && state.pausedAt) {
+      const pausedMs = Date.now() - state.pausedAt;
+      if (pausedMs >= 60000) {
+        const rewindSec = pausedMs >= 3600000 ? 8 : pausedMs >= 600000 ? 5 : 3;
+        ui.audio.currentTime = Math.max(0, (ui.audio.currentTime || 0) - rewindSec);
+        setToast(`Smart rewind −${rewindSec}s`);
+      }
+      state.pausedAt = null;
+    }
+    updateAudioFx();
+    ui.audio.play().catch((err) => setToast(err.message, 'error'));
+  } else {
+    ui.audio.pause();
+  }
 });
-ui.audio.addEventListener('play', () => { ui.playBtn.textContent = '❚❚'; });
-ui.audio.addEventListener('pause', () => { ui.playBtn.textContent = '▶'; persistPosition(true); });
+ui.audio.addEventListener('play', () => {
+  ui.playBtn.textContent = '❚❚';
+  state.lastTickAt = performance.now();
+  updateAudioFx();
+});
+ui.audio.addEventListener('pause', () => {
+  ui.playBtn.textContent = '▶';
+  state.pausedAt = Date.now();
+  state.lastTickAt = 0;
+  persistPosition(true);
+});
 ui.audio.addEventListener('timeupdate', () => {
   syncProgressUI();
+  if (!ui.audio.paused && state.lastTickAt > 0) {
+    const now = performance.now();
+    const dt = (now - state.lastTickAt) / 1000;
+    state.lastTickAt = now;
+    if (dt > 0 && dt < 5) recordListeningSeconds(dt);
+  }
   if (state.sleepTimerEnd && Date.now() >= state.sleepTimerEnd) {
     ui.audio.pause();
     state.sleepTimerEnd = null;
@@ -1596,10 +2183,61 @@ ui.chScrubber.addEventListener('change', () => {
 // Custom speed selector popover (0.50x - 4.00x, step 0.05x)
 ui.speedBtn.addEventListener('click', (e) => {
   e.stopPropagation();
+  ui.fxPopover.classList.add('hidden');
   ui.speedPopover.classList.toggle('hidden');
 });
 ui.speedPopover.addEventListener('click', (e) => e.stopPropagation());
-document.addEventListener('click', () => ui.speedPopover.classList.add('hidden'));
+ui.fxBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  ui.speedPopover.classList.add('hidden');
+  ui.fxPopover.classList.toggle('hidden');
+});
+ui.fxPopover.addEventListener('click', (e) => e.stopPropagation());
+document.addEventListener('click', () => {
+  ui.speedPopover.classList.add('hidden');
+  ui.fxPopover.classList.add('hidden');
+});
+
+ui.smartRewindToggle.checked = state.smartRewind;
+ui.voiceBoostToggle.checked = state.voiceBoost;
+ui.skipSilenceToggle.checked = state.skipSilence;
+ui.smartRewindToggle.addEventListener('change', () => {
+  state.smartRewind = ui.smartRewindToggle.checked;
+  localStorage.setItem('bb_smart_rewind', state.smartRewind ? '1' : '0');
+});
+ui.voiceBoostToggle.addEventListener('change', () => {
+  state.voiceBoost = ui.voiceBoostToggle.checked;
+  localStorage.setItem('bb_voice_boost', state.voiceBoost ? '1' : '0');
+  updateAudioFx();
+});
+ui.skipSilenceToggle.addEventListener('change', () => {
+  state.skipSilence = ui.skipSilenceToggle.checked;
+  localStorage.setItem('bb_skip_silence', state.skipSilence ? '1' : '0');
+  updateAudioFx();
+});
+
+// Zero-copy desktop folder button (Chromium only)
+if ('showDirectoryPicker' in window && !window.matchMedia('(pointer: coarse)').matches) {
+  ui.pickFolderBtn.classList.remove('hidden');
+  ui.pickFolderBtn.addEventListener('click', addLocalFolderZeroCopy);
+}
+
+// Dropbox opt-in sync modal
+ui.openSyncBtn.addEventListener('click', () => {
+  refreshSyncUI();
+  ui.syncModal.classList.remove('hidden');
+});
+ui.closeSyncBtn.addEventListener('click', () => ui.syncModal.classList.add('hidden'));
+ui.syncModal.addEventListener('click', (e) => {
+  if (e.target === ui.syncModal) ui.syncModal.classList.add('hidden');
+});
+ui.dbxConnectBtn.addEventListener('click', startDropboxPkce);
+ui.dbxSyncNowBtn.addEventListener('click', runDropboxSync);
+ui.dbxDisconnectBtn.addEventListener('click', () => {
+  localStorage.removeItem('bb_dbx_token');
+  refreshSyncUI();
+  setToast('Disconnected from Dropbox.');
+});
 ui.speedSlider.addEventListener('input', () => applySpeed(ui.speedSlider.value, true));
 ui.speedInput.addEventListener('change', () => applySpeed(ui.speedInput.value, true));
 ui.speedMinusBtn.addEventListener('click', () => applySpeed(Number(ui.speedSlider.value) - 0.05, true));
@@ -1868,7 +2506,9 @@ async function requestPersistentStorage() {
   state.db = await openDb();
   state.books = (await idbAll(STORE_BOOKS)).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
   state.bookmarks = await idbAll(STORE_BOOKMARKS);
+  state.stats = await idbAll(STORE_STATS);
   await loadWasm();
+  await finishDropboxPkceIfPresent();
   renderLibrary();
   if (state.books.length > 0) {
     await selectBook(state.books[0].id);

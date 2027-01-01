@@ -1,5 +1,5 @@
 Package {
     name: "bloodbook"
     version: "0.1.0"
-    ffi: Ffi { symbols: ["bb_parse_atom_header", "bb_parse_moov", "bb_parse_id3", "bb_decode_qt_text"] }
+    ffi: Ffi { symbols: ["bb_parse_atom_header", "bb_parse_moov", "bb_parse_id3", "bb_decode_qt_text", "bb_parse_mp3_duration"] }
 }

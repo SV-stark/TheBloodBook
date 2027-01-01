@@ -214,3 +214,38 @@ test "parse id3v2.3 chap frames sorted with embedded tit2" {
     assert c1.start_ms == 60000
     assert c1.end_ms == 120000
 }
+
+test "parse mp3 xing duration header" {
+    // MPEG-1 Layer III, 128kbps (br_idx=9), 44100Hz (sr_idx=0), stereo (ch_mode=0 -> side_info=32)
+    let f = std.bytes.Bytes.new()
+    f.push_byte(255) // sync
+    f.push_byte(251) // 111 11(MPEG1) 01(L3) 1(no CRC)
+    f.push_byte(144) // 1001(128kbps) 00(44100Hz) 0 0
+    f.push_byte(0)   // stereo
+    let i: u64 = 0
+    while i < 32 {
+        f.push_byte(0)
+        i = i + 1
+    }
+    f.push_str("Xing")
+    f.push_u32_be(1)    // frames flag
+    f.push_u32_be(3828) // ~100 seconds at 44100Hz / 1152 samples per frame
+    let ms = parse_mp3_duration_ms(f.view_of(), 1600000)
+    assert ms >= 99900 && ms <= 100100
+}
+
+test "parse mp3 cbr duration fallback" {
+    // MPEG-1 Layer III, 128kbps (16000 bytes/sec), 1600000 bytes -> 100000 ms
+    let f = std.bytes.Bytes.new()
+    f.push_byte(255)
+    f.push_byte(251)
+    f.push_byte(144)
+    f.push_byte(0)
+    let j: u64 = 0
+    while j < 64 {
+        f.push_byte(0)
+        j = j + 1
+    }
+    let ms = parse_mp3_duration_ms(f.view_of(), 1600000)
+    assert ms == 100000
+}

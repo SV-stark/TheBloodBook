@@ -1009,5 +1009,139 @@ pub fn bb_decode_qt_text(data: [u8], mut out: [u8]) -> u32 {
     write_out(raw.view_of(), mut out)
 }
 
+fn mp3_bitrate_kbps(mpeg_ver: u8, br_idx: u8) -> u64 {
+    if br_idx == 0 || br_idx >= 15 { return 0 }
+    if mpeg_ver == 3 {
+        // MPEG-1 Layer III
+        if br_idx == 1 { return 32 }
+        if br_idx == 2 { return 40 }
+        if br_idx == 3 { return 48 }
+        if br_idx == 4 { return 56 }
+        if br_idx == 5 { return 64 }
+        if br_idx == 6 { return 80 }
+        if br_idx == 7 { return 96 }
+        if br_idx == 8 { return 112 }
+        if br_idx == 9 { return 128 }
+        if br_idx == 10 { return 160 }
+        if br_idx == 11 { return 192 }
+        if br_idx == 12 { return 224 }
+        if br_idx == 13 { return 256 }
+        if br_idx == 14 { return 320 }
+    } else {
+        // MPEG-2 / MPEG-2.5 Layer III
+        if br_idx == 1 { return 8 }
+        if br_idx == 2 { return 16 }
+        if br_idx == 3 { return 24 }
+        if br_idx == 4 { return 32 }
+        if br_idx == 5 { return 40 }
+        if br_idx == 6 { return 48 }
+        if br_idx == 7 { return 56 }
+        if br_idx == 8 { return 64 }
+        if br_idx == 9 { return 80 }
+        if br_idx == 10 { return 96 }
+        if br_idx == 11 { return 112 }
+        if br_idx == 12 { return 128 }
+        if br_idx == 13 { return 144 }
+        if br_idx == 14 { return 160 }
+    }
+    0
+}
+
+fn mp3_sample_rate(mpeg_ver: u8, sr_idx: u8) -> u64 {
+    if sr_idx >= 3 { return 0 }
+    if mpeg_ver == 3 {
+        if sr_idx == 0 { return 44100 }
+        if sr_idx == 1 { return 48000 }
+        return 32000
+    } else if mpeg_ver == 2 {
+        if sr_idx == 0 { return 22050 }
+        if sr_idx == 1 { return 24000 }
+        return 16000
+    } else if mpeg_ver == 0 {
+        if sr_idx == 0 { return 11025 }
+        if sr_idx == 1 { return 12000 }
+        return 8000
+    }
+    0
+}
+
+// Compute MP3 duration in milliseconds from a header slice starting after (or including) ID3v2.
+// Checks Xing/Info VBR header, VBRI header, or falls back to CBR bitrate estimation using `file_size`.
+pub fn parse_mp3_duration_ms(b: [u8], file_size: u64) -> u64 {
+    let n = b.len()
+    if n < 4 { return 0 }
+    let start: u64 = 0
+    if n >= 10 && b[0] == 73 && b[1] == 68 && b[2] == 51 {
+        let tag_sz = read_synchsafe_u32(b, 6)
+        start = 10 + tag_sz
+    }
+    if start >= n { return 0 }
+    let p = start
+    while p + 4 <= n {
+        let b0 = b[p]
+        let b1 = b[p + 1]
+        if b0 == 255 && (b1 & 224) == 224 {
+            let mpeg_ver = (b1 >> 3) & 3
+            let layer = (b1 >> 1) & 3
+            // Require Layer III (layer == 1) and valid MPEG version (not 1)
+            if layer == 1 && mpeg_ver != 1 {
+                let b2 = b[p + 2]
+                let b3 = b[p + 3]
+                let br_idx = (b2 >> 4) & 15
+                let sr_idx = (b2 >> 2) & 3
+                let ch_mode = (b3 >> 6) & 3
+                let br_kbps = mp3_bitrate_kbps(mpeg_ver, br_idx)
+                let sr = mp3_sample_rate(mpeg_ver, sr_idx)
+                if br_kbps > 0 && sr > 0 {
+                    let samples_per_frame: u64 = if mpeg_ver == 3 { 1152 } else { 576 }
+                    // Check Xing / Info header side-info offset
+                    let side_info: u64 = if mpeg_ver == 3 {
+                        if ch_mode == 3 { 17 } else { 32 }
+                    } else {
+                        if ch_mode == 3 { 9 } else { 17 }
+                    }
+                    let xing_off = p + 4 + side_info
+                    if xing_off + 12 <= n {
+                        let is_xing = match_tag4(b, xing_off, 88, 105, 110, 103) || match_tag4(b, xing_off, 73, 110, 102, 111)
+                        if is_xing {
+                            let flags = read_u32_be(b, xing_off + 4)
+                            if (flags & 1) == 1 {
+                                let frames = read_u32_be(b, xing_off + 8)
+                                if frames > 0 {
+                                    return (frames * samples_per_frame * 1000) / sr
+                                }
+                            }
+                        }
+                    }
+                    // Check Fraunhofer VBRI header at offset 36 from frame start
+                    let vbri_off = p + 36
+                    if vbri_off + 18 <= n && match_tag4(b, vbri_off, 86, 66, 82, 73) {
+                        let frames = read_u32_be(b, vbri_off + 14)
+                        if frames > 0 {
+                            return (frames * samples_per_frame * 1000) / sr
+                        }
+                    }
+                    // Fallback: CBR estimate
+                    let audio_bytes = if file_size > start { file_size - start } else { 0 }
+                    if audio_bytes > 0 {
+                        return (audio_bytes * 8) / br_kbps
+                    }
+                    return 0
+                }
+            }
+        }
+        p = p + 1
+    }
+    0
+}
+
+// Compute MP3 duration in milliseconds from header bytes and total file size (split into u32 lo/hi).
+// Returns duration in milliseconds as u32 (up to ~49.7 days of audio).
+@export("bb_parse_mp3_duration")
+pub fn bb_parse_mp3_duration(data: [u8], file_size_lo: u32, file_size_hi: u32) -> u32 {
+    let total = (file_size_hi.to_u64() * 4294967296) + file_size_lo.to_u64()
+    parse_mp3_duration_ms(data, total).to_u32()
+}
+
 // Entry stub for standalone `blood build` if needed.
 pub fn main() -> u8 { 0 }

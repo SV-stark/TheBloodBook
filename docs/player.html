@@ -27,7 +27,8 @@
           <div style="font-size:0.76rem;color:var(--text-dim);margin-top:2px;">Drop <code>.m4b</code> or <code>.mp3</code> files (multiple MP3s auto-group as 1 book)</div>
           <div class="add-actions">
             <button id="pickFileBtn" class="btn btn-sm btn-primary" type="button">Open File</button>
-            <button id="toggleUrlBtn" class="btn btn-sm" type="button">From URL</button>
+            <button id="pickFolderBtn" class="btn btn-sm hidden" type="button" title="Zero-copy local folder (Chromium)">Folder</button>
+            <button id="toggleUrlBtn" class="btn btn-sm" type="button">URL</button>
           </div>
           <input id="fileInput" type="file" accept=".m4b,.mp3,.m4a,.mp4,audio/*" multiple hidden>
 
@@ -47,9 +48,10 @@
           <div class="empty-state">Your library is empty. Open a local M4B/MP3 file or paste a resumable URL.</div>
         </div>
       </div>
-      <div class="pane-header" style="border-top:1px solid var(--border);border-bottom:0;padding:10px 14px;">
-        <button id="exportStateBtn" class="btn btn-sm" type="button" style="flex:1;">Export JSON</button>
-        <button id="importStateBtn" class="btn btn-sm" type="button" style="flex:1;">Import JSON</button>
+      <div class="pane-header" style="border-top:1px solid var(--border);border-bottom:0;padding:10px 14px;gap:6px;">
+        <button id="openSyncBtn" class="btn btn-sm" type="button" title="Opt-in Dropbox JSON sync">Sync</button>
+        <button id="exportStateBtn" class="btn btn-sm" type="button" style="flex:1;">Export</button>
+        <button id="importStateBtn" class="btn btn-sm" type="button" style="flex:1;">Import</button>
         <input id="importInput" type="file" accept="application/json,.json" hidden>
       </div>
     </aside>
@@ -143,6 +145,23 @@
               <option value="chapter">End of ch.</option>
             </select>
           </label>
+          <div class="speed-control">
+            <button id="fxBtn" class="btn btn-sm" type="button" title="Audio enhancement &amp; smart rewind">Audio FX</button>
+            <div id="fxPopover" class="fx-popover hidden" role="dialog" aria-label="Audio effects">
+              <label class="fx-toggle">
+                <span>Smart Rewind<small>Rewind 3–8s after pausing &gt;1m</small></span>
+                <input id="smartRewindToggle" type="checkbox" checked>
+              </label>
+              <label class="fx-toggle">
+                <span>Voice Boost<small>Compressor + +4 dB vocal gain</small></span>
+                <input id="voiceBoostToggle" type="checkbox">
+              </label>
+              <label class="fx-toggle">
+                <span>Skip Silence<small>Speeds through quiet gaps</small></span>
+                <input id="skipSilenceToggle" type="checkbox">
+              </label>
+            </div>
+          </div>
           <label class="vol-wrap">
             <span>🔊</span>
             <input id="volumeRange" class="range" type="range" min="0" max="1" step="0.02" value="1" aria-label="Volume">
@@ -215,6 +234,7 @@
         <button type="button" class="pill-btn" data-filter="opfs">OPFS Offline</button>
         <button type="button" class="pill-btn" data-filter="url">URL</button>
         <button type="button" class="pill-btn" data-filter="local">Local</button>
+        <button type="button" class="pill-btn" data-filter="finished">Finished</button>
       </div>
       <select id="gridSort" class="select" style="width:auto;margin-left:auto;">
         <option value="recent">Recently Added</option>
@@ -222,10 +242,42 @@
         <option value="progress">Progress</option>
       </select>
     </div>
+    <div id="statsStrip" class="stats-strip">
+      <div class="stat-card"><div id="statHours" class="stat-val">0.0h</div><div class="stat-lbl">Listened</div></div>
+      <div class="stat-card"><div id="statStreak" class="stat-val">0d</div><div class="stat-lbl">Streak</div></div>
+      <div class="stat-card"><div id="statFinished" class="stat-val">0</div><div class="stat-lbl">Finished</div></div>
+    </div>
+    <div id="continueRow" class="continue-row hidden">
+      <div class="continue-title">Continue Listening</div>
+      <div id="continueScroll" class="continue-scroll"></div>
+    </div>
     <div id="libraryGrid" class="library-grid">
       <div class="empty-state">No books in your library yet.</div>
     </div>
   </section>
+
+  <!-- Opt-in Cloud Sync Modal (Dropbox OAuth PKCE, JSON state only) -->
+  <div id="syncModal" class="modal-backdrop hidden" role="dialog" aria-label="Dropbox sync">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Opt-in Sync (Dropbox)</h3>
+        <button id="closeSyncBtn" class="btn btn-sm btn-ghost" type="button">✕</button>
+      </div>
+      <p style="margin:0;font-size:0.84rem;color:var(--text-dim);">
+        Syncs only your tiny JSON state (<code>positions</code>, <code>bookmarks</code>, <code>notes</code>, <code>speed</code>, <code>stats</code>) directly between your browser and Dropbox. Audio files never leave your device.
+      </p>
+      <label style="display:grid;gap:4px;font-size:0.82rem;">
+        <span>Dropbox App Key</span>
+        <input id="dbxAppKey" class="input" type="text" placeholder="Your Dropbox App Key (PKCE enabled)">
+      </label>
+      <div id="syncStatusText" style="font-size:0.8rem;color:var(--text-dim);">Not connected.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button id="dbxConnectBtn" class="btn btn-sm btn-primary" type="button">Connect Dropbox</button>
+        <button id="dbxSyncNowBtn" class="btn btn-sm hidden" type="button">Sync Now</button>
+        <button id="dbxDisconnectBtn" class="btn btn-sm btn-ghost hidden" type="button">Disconnect</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Mobile Bottom Navigation (Android Phone PWA) -->
   <nav id="bottomNav" class="bottom-nav" aria-label="Primary">
