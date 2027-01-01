@@ -48,6 +48,7 @@ const ui = {
   importStateBtn: $('importStateBtn'),
   importInput: $('importInput'),
   coverFrame: $('coverFrame'),
+  subtitleInput: $('subtitleInput'),
   nowTitle: $('nowTitle'),
   nowAuthor: $('nowAuthor'),
   nowChapter: $('nowChapter'),
@@ -138,6 +139,8 @@ const state = {
   pausedAt: null,
   lastTickAt: 0,
   userSpeed: 1,
+  lyricsMode: false,
+  activeCueIdx: -1,
   smartRewind: localStorage.getItem('bb_smart_rewind') !== '0',
   voiceBoost: localStorage.getItem('bb_voice_boost') === '1',
   skipSilence: localStorage.getItem('bb_skip_silence') === '1',
@@ -830,6 +833,182 @@ async function runDropboxSync() {
   } catch (err) {
     ui.syncStatusText.textContent = `Sync error: ${err.message}`;
     setToast(`Dropbox sync error: ${err.message}`, 'error');
+  }
+}
+
+// ---------------- Synced Transcript / Lyrics (SRT, VTT, LRC) ----------------
+function parseTimestampMs(raw) {
+  const clean = raw.trim().replace(',', '.');
+  const parts = clean.split(':').map(Number);
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 3) return Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000);
+  if (parts.length === 2) return Math.round((parts[0] * 60 + parts[1]) * 1000);
+  return Math.round(parts[0] * 1000);
+}
+
+function parseSrtOrVtt(text) {
+  const blocks = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split(/\n{2,}/);
+  const cues = [];
+  for (const block of blocks) {
+    const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length === 0 || lines[0].startsWith('WEBVTT') || lines[0].startsWith('NOTE')) continue;
+    const arrowIdx = lines.findIndex((l) => l.includes('-->'));
+    if (arrowIdx < 0) continue;
+    const [startStr, endPart] = lines[arrowIdx].split('-->');
+    const endStr = (endPart || '').trim().split(/\s+/)[0] || startStr;
+    const cueText = lines.slice(arrowIdx + 1).join(' ').replace(/<[^>]+>/g, '').trim();
+    if (!cueText) continue;
+    cues.push({
+      startMs: parseTimestampMs(startStr),
+      endMs: parseTimestampMs(endStr),
+      text: cueText,
+    });
+  }
+  return cues.sort((a, b) => a.startMs - b.startMs);
+}
+
+function parseLrc(text) {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const cues = [];
+  for (const line of lines) {
+    const matches = [...line.matchAll(/\[(\d{1,2}:\d{2}(?:[.:]\d{1,3})?)\]/g)];
+    if (matches.length === 0) continue;
+    const lyric = line.replace(/\[[^\]]+\]/g, '').trim();
+    if (!lyric) continue;
+    for (const m of matches) {
+      cues.push({ startMs: parseTimestampMs(m[1]), endMs: 0, text: lyric });
+    }
+  }
+  cues.sort((a, b) => a.startMs - b.startMs);
+  for (let i = 0; i < cues.length - 1; i++) {
+    cues[i].endMs = cues[i + 1].startMs;
+  }
+  return cues;
+}
+
+function parseTranscriptFile(fileName, text) {
+  if (/\.lrc$/i.test(fileName)) return parseLrc(text);
+  return parseSrtOrVtt(text);
+}
+
+async function attachTranscriptToActiveBook(file) {
+  const book = getActiveBook();
+  if (!book) {
+    setToast('Open an audiobook first before attaching a transcript.', 'error');
+    return;
+  }
+  try {
+    const text = await file.text();
+    const cues = parseTranscriptFile(file.name, text);
+    if (cues.length === 0) {
+      setToast('No timed lines found in transcript file.', 'error');
+      return;
+    }
+    book.transcript = cues;
+    book.transcriptName = file.name;
+    await idbPut(STORE_BOOKS, book);
+    state.lyricsMode = true;
+    state.activeCueIdx = -1;
+    renderStageCoverOrLyrics(book);
+    setToast(`Attached ${cues.length} synced lines from ${file.name}`, 'ok');
+  } catch (err) {
+    setToast(`Could not parse transcript: ${err.message}`, 'error');
+  }
+}
+
+function renderStageCoverOrLyrics(book) {
+  ui.coverFrame.classList.toggle('lyrics-mode', state.lyricsMode);
+  ui.coverFrame.innerHTML = '';
+
+  if (state.lyricsMode) {
+    const cues = (book && Array.isArray(book.transcript) && book.transcript) || [];
+    if (cues.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'lyrics-empty';
+      const msg = document.createElement('div');
+      msg.textContent = 'No synced transcript (.srt / .vtt / .lrc) attached to this book yet.';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-sm btn-primary';
+      btn.textContent = '+ Attach .SRT / .VTT / .LRC';
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        ui.subtitleInput.click();
+      });
+      const back = document.createElement('button');
+      back.type = 'button';
+      back.className = 'btn btn-sm btn-ghost';
+      back.textContent = 'Back to cover';
+      back.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.lyricsMode = false;
+        renderStageCoverOrLyrics(book);
+      });
+      empty.append(msg, btn, back);
+      ui.coverFrame.append(empty);
+      return;
+    }
+
+    const scroller = document.createElement('div');
+    scroller.className = 'lyrics-view';
+    cues.forEach((cue, i) => {
+      const line = document.createElement('button');
+      line.type = 'button';
+      line.className = 'lyrics-line';
+      line.dataset.idx = String(i);
+      line.textContent = cue.text;
+      line.addEventListener('click', (e) => {
+        e.stopPropagation();
+        seekBookGlobal(cue.startMs / 1000, true);
+      });
+      scroller.append(line);
+    });
+    const hint = document.createElement('span');
+    hint.className = 'lyrics-hint';
+    hint.textContent = 'Tap to show cover';
+    ui.coverFrame.append(scroller, hint);
+    state.activeCueIdx = -1;
+    syncLyricsHighlight(book);
+    return;
+  }
+
+  if (book && book.coverBlob) {
+    if (!state.activeCoverUrl) state.activeCoverUrl = URL.createObjectURL(book.coverBlob);
+    const img = document.createElement('img');
+    img.src = state.activeCoverUrl;
+    img.alt = book.title;
+    ui.coverFrame.append(img);
+  } else {
+    ui.coverFrame.innerHTML = `<div class="cover-placeholder">${book && book.format?.startsWith('mp3') ? '🎵' : '🎧'}</div>`;
+  }
+  if (book && Array.isArray(book.transcript) && book.transcript.length > 0) {
+    const hint = document.createElement('span');
+    hint.className = 'lyrics-hint';
+    hint.textContent = 'Tap for live transcript';
+    ui.coverFrame.append(hint);
+  }
+}
+
+function syncLyricsHighlight(book) {
+  if (!state.lyricsMode || !book || !Array.isArray(book.transcript) || book.transcript.length === 0) return;
+  const ms = getGlobalTimeSec(book) * 1000;
+  const cues = book.transcript;
+  let idx = -1;
+  for (let i = 0; i < cues.length; i++) {
+    if (ms >= cues[i].startMs) idx = i;
+    else break;
+  }
+  if (idx === state.activeCueIdx) return;
+  state.activeCueIdx = idx;
+  const scroller = ui.coverFrame.querySelector('.lyrics-view');
+  if (!scroller) return;
+  const nodes = scroller.querySelectorAll('.lyrics-line');
+  nodes.forEach((n, i) => {
+    n.classList.toggle('active', i === idx);
+    n.classList.toggle('past', i < idx);
+  });
+  if (idx >= 0 && nodes[idx]) {
+    nodes[idx].scrollIntoView({ block: 'center', behavior: 'smooth' });
   }
 }
 
@@ -2029,6 +2208,7 @@ async function selectBook(bookId, transientFile = null) {
   if (!book) return;
   state.activeBookId = bookId;
   state.activeChapterIdx = -1;
+  state.activeCueIdx = -1;
   state.activeTrackIdx = book.activeTrackIdx || 0;
 
   if (state.activeObjectUrl) {
@@ -2046,14 +2226,8 @@ async function selectBook(bookId, transientFile = null) {
 
   if (book.coverBlob) {
     state.activeCoverUrl = URL.createObjectURL(book.coverBlob);
-    ui.coverFrame.innerHTML = '';
-    const img = document.createElement('img');
-    img.src = state.activeCoverUrl;
-    img.alt = book.title;
-    ui.coverFrame.append(img);
-  } else {
-    ui.coverFrame.innerHTML = `<div class="cover-placeholder">${book.format.startsWith('mp3') ? '🎵' : '🎧'}</div>`;
   }
+  renderStageCoverOrLyrics(book);
 
   if (book.format === 'mp3-multi' && Array.isArray(book.tracks) && book.tracks.length > 0) {
     const startIdx = Math.min(book.activeTrackIdx || 0, book.tracks.length - 1);
@@ -2137,6 +2311,7 @@ function syncProgressUI() {
   if (!state.isSeekingBook) {
     ui.bookScrubber.value = dur > 0 ? String(Math.round((cur / dur) * 1000)) : '0';
   }
+  syncLyricsHighlight(book);
   ui.bookElapsed.textContent = fmtTime(cur);
   ui.bookTotal.textContent = fmtTime(dur);
   ui.bookPct.textContent = dur > 0 ? `${Math.round((cur / dur) * 100)}%` : '0%';
@@ -2380,12 +2555,32 @@ async function addLocalZipFile(zipFile) {
   }
 }
 
+// Cover <-> YouTube Music-style live transcript toggle
+ui.coverFrame.addEventListener('click', () => {
+  const book = getActiveBook();
+  if (!book) return;
+  state.lyricsMode = !state.lyricsMode;
+  renderStageCoverOrLyrics(book);
+});
+ui.coverFrame.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    ui.coverFrame.click();
+  }
+});
+ui.subtitleInput.addEventListener('change', async () => {
+  const f = ui.subtitleInput.files?.[0];
+  if (f) await attachTranscriptToActiveBook(f);
+  ui.subtitleInput.value = '';
+});
+
 async function handleSelectedFiles(fileList) {
   const files = Array.from(fileList || []);
   if (files.length === 0) return;
+  const subs = files.filter((f) => /\.(srt|vtt|lrc)$/i.test(f.name));
   const zips = files.filter((f) => /\.zip$/i.test(f.name) || f.type === 'application/zip');
-  const mp3s = files.filter((f) => !zips.includes(f) && (/\.mp3$/i.test(f.name) || f.type === 'audio/mpeg'));
-  const others = files.filter((f) => !zips.includes(f) && !mp3s.includes(f));
+  const mp3s = files.filter((f) => !subs.includes(f) && !zips.includes(f) && (/\.mp3$/i.test(f.name) || f.type === 'audio/mpeg'));
+  const others = files.filter((f) => !subs.includes(f) && !zips.includes(f) && !mp3s.includes(f));
   for (const z of zips) {
     await addLocalZipFile(z);
   }
@@ -2396,6 +2591,9 @@ async function handleSelectedFiles(fileList) {
   }
   for (const f of others) {
     await addLocalFile(f);
+  }
+  for (const sf of subs) {
+    await attachTranscriptToActiveBook(sf);
   }
 }
 

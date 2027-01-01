@@ -76,9 +76,10 @@
       </div>
 
       <section class="player-center">
-        <div id="coverFrame" class="cover-frame">
+        <div id="coverFrame" class="cover-frame" role="button" tabindex="0" title="Click to toggle synced transcript (SRT / VTT / LRC)">
           <div class="cover-placeholder">🎧</div>
         </div>
+        <input id="subtitleInput" type="file" accept=".srt,.vtt,.lrc,text/plain" hidden>
 
         <h1 id="nowTitle" class="now-title">Ready to listen</h1>
         <p id="nowAuthor" class="now-author">Drop a local .m4b / .mp3 file or add a Range-capable URL</p>
