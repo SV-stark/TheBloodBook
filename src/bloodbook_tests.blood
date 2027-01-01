@@ -147,3 +147,70 @@ test "decode quicktime text sample" {
     s.push_str("Chapter 1")
     assert decode_qt_text_sample(s.view_of()) == "Chapter 1"
 }
+
+test "parse id3v2.3 chap frames sorted with embedded tit2" {
+    // Build chapter 2 first (out of order) to verify sorting by start_ms
+    let sub2 = std.bytes.Bytes.new()
+    sub2.push_byte(3) // UTF-8
+    sub2.push_str("Second Chapter")
+    let chap2 = std.bytes.Bytes.new()
+    chap2.push_str("chp2")
+    chap2.push_byte(0)
+    chap2.push_u32_be(60000)
+    chap2.push_u32_be(120000)
+    chap2.push_u32_be(4294967295)
+    chap2.push_u32_be(4294967295)
+    chap2.push_str("TIT2")
+    chap2.push_u32_be(sub2.len().to_u32())
+    chap2.push_u16_be(0)
+    chap2.push_bytes(sub2.view_of())
+
+    let sub1 = std.bytes.Bytes.new()
+    sub1.push_byte(3)
+    sub1.push_str("Opening")
+    let chap1 = std.bytes.Bytes.new()
+    chap1.push_str("chp1")
+    chap1.push_byte(0)
+    chap1.push_u32_be(0)
+    chap1.push_u32_be(60000)
+    chap1.push_u32_be(4294967295)
+    chap1.push_u32_be(4294967295)
+    chap1.push_str("TIT2")
+    chap1.push_u32_be(sub1.len().to_u32())
+    chap1.push_u16_be(0)
+    chap1.push_bytes(sub1.view_of())
+
+    let frames = std.bytes.Bytes.new()
+    frames.push_str("CHAP")
+    frames.push_u32_be(chap2.len().to_u32())
+    frames.push_u16_be(0)
+    frames.push_bytes(chap2.view_of())
+    frames.push_str("CHAP")
+    frames.push_u32_be(chap1.len().to_u32())
+    frames.push_u16_be(0)
+    frames.push_bytes(chap1.view_of())
+
+    let sz = frames.len()
+    let tag = std.bytes.Bytes.new()
+    tag.push_str("ID3")
+    tag.push_byte(3) // v2.3
+    tag.push_byte(0)
+    tag.push_byte(0)
+    tag.push_byte(((sz >> 21) & 127).to_u8())
+    tag.push_byte(((sz >> 14) & 127).to_u8())
+    tag.push_byte(((sz >> 7) & 127).to_u8())
+    tag.push_byte((sz & 127).to_u8())
+    tag.push_bytes(frames.view_of())
+
+    let parsed = parse_id3_bytes(tag.view_of())
+    assert parsed.format == "mp3"
+    assert parsed.chapters.len() == 2
+    let c0 = parsed.chapters.get_cloned(0) ?? Chapter { title: "", start_ms: 0, end_ms: 0 }
+    let c1 = parsed.chapters.get_cloned(1) ?? Chapter { title: "", start_ms: 0, end_ms: 0 }
+    assert c0.title == "Opening"
+    assert c0.start_ms == 0
+    assert c0.end_ms == 60000
+    assert c1.title == "Second Chapter"
+    assert c1.start_ms == 60000
+    assert c1.end_ms == 120000
+}
