@@ -24,13 +24,13 @@
       <div class="pane-body">
         <div id="dropZone" class="add-box">
           <div style="font-size:0.86rem;font-weight:600;">Add Audiobook</div>
-          <div style="font-size:0.76rem;color:var(--text-dim);margin-top:2px;">Drop <code>.m4b</code> or <code>.mp3</code> files (multiple MP3s auto-group as 1 book)</div>
+          <div style="font-size:0.76rem;color:var(--text-dim);margin-top:2px;">Drop <code>.m4b</code>, <code>.mp3</code>, or <code>.zip</code> (multi-MP3 auto-grouped)</div>
           <div class="add-actions">
             <button id="pickFileBtn" class="btn btn-sm btn-primary" type="button">Open File</button>
             <button id="pickFolderBtn" class="btn btn-sm hidden" type="button" title="Zero-copy local folder (Chromium)">Folder</button>
             <button id="toggleUrlBtn" class="btn btn-sm" type="button">URL</button>
           </div>
-          <input id="fileInput" type="file" accept=".m4b,.mp3,.m4a,.mp4,audio/*" multiple hidden>
+          <input id="fileInput" type="file" accept=".m4b,.mp3,.m4a,.mp4,.zip,audio/*,application/zip" multiple hidden>
 
           <form id="urlForm" class="url-form hidden">
             <input id="urlInput" class="input" type="url" placeholder="https://.../book.m4b or playlist.m3u" required>

@@ -2015,11 +2015,124 @@ function syncProgressUI() {
 }
 
 // ---------------- Event Wiring ----------------
+// ---------------- Local ZIP Archive Extractor (STORE + native DEFLATE) ----------------
+async function extractZipEntries(zipFile) {
+  const tailLen = Math.min(zipFile.size, 65557);
+  const tailStart = zipFile.size - tailLen;
+  const tail = new Uint8Array(await zipFile.slice(tailStart, zipFile.size).arrayBuffer());
+  const tailDv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+
+  // Locate End of Central Directory (0x06054b50)
+  let eocdOff = -1;
+  for (let i = tail.byteLength - 22; i >= 0; i--) {
+    if (tailDv.getUint32(i, true) === 0x06054b50) {
+      eocdOff = i;
+      break;
+    }
+  }
+  if (eocdOff < 0) throw new Error('Invalid ZIP file (missing End of Central Directory)');
+
+  const cdSize = tailDv.getUint32(eocdOff + 12, true);
+  const cdOffset = tailDv.getUint32(eocdOff + 16, true);
+  if (cdOffset === 0xffffffff || cdSize === 0xffffffff) {
+    throw new Error('ZIP64 archives are not supported yet');
+  }
+
+  const cd = new Uint8Array(await zipFile.slice(cdOffset, cdOffset + cdSize).arrayBuffer());
+  const cdDv = new DataView(cd.buffer, cd.byteOffset, cd.byteLength);
+  const entries = [];
+  let p = 0;
+
+  while (p + 46 <= cd.byteLength) {
+    if (cdDv.getUint32(p, true) !== 0x02014b50) break;
+    const method = cdDv.getUint16(p + 10, true);
+    const compSize = cdDv.getUint32(p + 20, true);
+    const uncompSize = cdDv.getUint32(p + 24, true);
+    const nameLen = cdDv.getUint16(p + 28, true);
+    const extraLen = cdDv.getUint16(p + 30, true);
+    const commentLen = cdDv.getUint16(p + 32, true);
+    const localHeaderOff = cdDv.getUint32(p + 42, true);
+    const name = textDecoder.decode(cd.subarray(p + 46, p + 46 + nameLen));
+    p += 46 + nameLen + extraLen + commentLen;
+
+    if (name.endsWith('/') || name.includes('__MACOSX/')) continue;
+    if (!/\.(mp3|m4b|m4a)$/i.test(name)) continue;
+
+    entries.push({ name, method, compSize, uncompSize, localHeaderOff });
+  }
+  return entries;
+}
+
+async function readZipEntryFile(zipFile, entry) {
+  const lh = new Uint8Array(await zipFile.slice(entry.localHeaderOff, entry.localHeaderOff + 30).arrayBuffer());
+  const lhDv = new DataView(lh.buffer, lh.byteOffset, lh.byteLength);
+  if (lhDv.getUint32(0, true) !== 0x04034b50) {
+    throw new Error(`Corrupt ZIP entry header: ${entry.name}`);
+  }
+  const nameLen = lhDv.getUint16(26, true);
+  const extraLen = lhDv.getUint16(28, true);
+  const dataStart = entry.localHeaderOff + 30 + nameLen + extraLen;
+  const rawSlice = zipFile.slice(dataStart, dataStart + entry.compSize);
+  const baseName = entry.name.split('/').pop() || entry.name;
+  const mime = /\.mp3$/i.test(baseName) ? 'audio/mpeg' : 'audio/mp4';
+
+  if (entry.method === 0) {
+    // STORE (uncompressed — standard for MP3/M4B zips)
+    return new File([rawSlice], baseName, { type: mime });
+  }
+  if (entry.method === 8) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('This browser does not support DecompressionStream for DEFLATE ZIP entries');
+    }
+    const stream = rawSlice.stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    const blob = await new Response(stream).blob();
+    return new File([blob], baseName, { type: mime });
+  }
+  throw new Error(`Unsupported ZIP compression method (${entry.method}) for ${baseName}`);
+}
+
+async function addLocalZipFile(zipFile) {
+  setToast(`Reading ZIP archive ${zipFile.name}…`);
+  try {
+    const entries = await extractZipEntries(zipFile);
+    if (entries.length === 0) {
+      setToast('No .mp3 or .m4b files found inside the ZIP.', 'error');
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+    const m4bs = entries.filter((e) => /\.(m4b|m4a)$/i.test(e.name));
+    const mp3s = entries.filter((e) => /\.mp3$/i.test(e.name));
+
+    if (mp3s.length > 0) {
+      const files = [];
+      for (let i = 0; i < mp3s.length; i++) {
+        setToast(`Extracting ${i + 1}/${mp3s.length}: ${mp3s[i].name.split('/').pop()}…`);
+        files.push(await readZipEntryFile(zipFile, mp3s[i]));
+      }
+      await addMultiMp3Files(files);
+    } else if (m4bs.length > 0) {
+      for (const e of m4bs) {
+        setToast(`Extracting ${e.name.split('/').pop()}…`);
+        const f = await readZipEntryFile(zipFile, e);
+        await addLocalFile(f);
+      }
+    }
+  } catch (err) {
+    console.error(err);
+    setToast(`ZIP import failed: ${err.message}`, 'error');
+  }
+}
+
 async function handleSelectedFiles(fileList) {
   const files = Array.from(fileList || []);
   if (files.length === 0) return;
-  const mp3s = files.filter((f) => /\.mp3$/i.test(f.name) || f.type === 'audio/mpeg');
-  const others = files.filter((f) => !mp3s.includes(f));
+  const zips = files.filter((f) => /\.zip$/i.test(f.name) || f.type === 'application/zip');
+  const mp3s = files.filter((f) => !zips.includes(f) && (/\.mp3$/i.test(f.name) || f.type === 'audio/mpeg'));
+  const others = files.filter((f) => !zips.includes(f) && !mp3s.includes(f));
+  for (const z of zips) {
+    await addLocalZipFile(z);
+  }
   if (mp3s.length > 1) {
     await addMultiMp3Files(mp3s);
   } else if (mp3s.length === 1) {
