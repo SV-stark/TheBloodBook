@@ -891,13 +891,157 @@ function parseTranscriptFile(fileName, text) {
   return parseSrtOrVtt(text);
 }
 
+// ---------------- Companion EPUB Reader (SMIL Media Overlays + proportional fallback) ----------------
+function resolveZipPath(baseDir, relPath) {
+  const cleanRel = decodeURIComponent((relPath || '').split('#')[0]);
+  const combined = baseDir ? `${baseDir}/${cleanRel}` : cleanRel;
+  const parts = combined.split('/');
+  const out = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') out.pop();
+    else out.push(part);
+  }
+  return out.join('/');
+}
+
+function parseSmilTimeMs(val) {
+  if (!val) return 0;
+  const s = val.trim().toLowerCase();
+  if (s.endsWith('ms')) return Math.round(parseFloat(s));
+  if (s.endsWith('s')) return Math.round(parseFloat(s) * 1000);
+  if (s.includes(':')) return parseTimestampMs(s);
+  const n = parseFloat(s);
+  return Number.isFinite(n) ? Math.round(n * 1000) : 0;
+}
+
+async function parseEpubToCues(epubFile, book) {
+  const reader = makeFileReader(epubFile);
+  const allEntries = await extractAllZipEntriesFromReader(reader, (n) => /\.(xml|opf|xhtml|html|htm|smil)$/i.test(n));
+  const entryMap = new Map(allEntries.map((e) => [e.name, e]));
+  const dp = new DOMParser();
+
+  async function readEntryText(path) {
+    const e = entryMap.get(path);
+    if (!e) return '';
+    const f = await readZipEntryFromReader(reader, e);
+    return await f.text();
+  }
+
+  const containerXml = await readEntryText('META-INF/container.xml');
+  if (!containerXml) throw new Error('EPUB missing META-INF/container.xml');
+  const cDoc = dp.parseFromString(containerXml, 'application/xml');
+  const opfPath = cDoc.querySelector('rootfile')?.getAttribute('full-path');
+  if (!opfPath) throw new Error('EPUB missing OPF rootfile path');
+  const opfDir = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/')) : '';
+
+  const opfXml = await readEntryText(opfPath);
+  const opfDoc = dp.parseFromString(opfXml, 'application/xml');
+  const manifest = new Map();
+  opfDoc.querySelectorAll('manifest > item').forEach((item) => {
+    manifest.set(item.getAttribute('id'), {
+      href: resolveZipPath(opfDir, item.getAttribute('href') || ''),
+      mediaType: item.getAttribute('media-type') || '',
+      overlay: item.getAttribute('media-overlay') || '',
+    });
+  });
+
+  const spineIds = Array.from(opfDoc.querySelectorAll('spine > itemref')).map((r) => r.getAttribute('idref'));
+  const hasOverlays = spineIds.some((id) => manifest.get(id)?.overlay);
+  const cues = [];
+
+  if (hasOverlays) {
+    // True EPUB3 Media Overlays (.smil) -> exact timestamped YouTube Music sync!
+    const xhtmlTextCache = new Map();
+    for (const id of spineIds) {
+      const m = manifest.get(id);
+      if (!m || !m.overlay) continue;
+      const smilItem = manifest.get(m.overlay);
+      if (!smilItem) continue;
+      const smilXml = await readEntryText(smilItem.href);
+      if (!smilXml) continue;
+      const smilDir = smilItem.href.includes('/') ? smilItem.href.slice(0, smilItem.href.lastIndexOf('/')) : '';
+      const smilDoc = dp.parseFromString(smilXml, 'application/xml');
+      for (const par of smilDoc.querySelectorAll('par')) {
+        const textEl = par.querySelector('text');
+        const audioEl = par.querySelector('audio');
+        if (!textEl || !audioEl) continue;
+        const src = textEl.getAttribute('src') || '';
+        const [relFile, fragId] = src.split('#');
+        const targetPath = resolveZipPath(smilDir, relFile);
+        let doc = xhtmlTextCache.get(targetPath);
+        if (!doc) {
+          const x = await readEntryText(targetPath);
+          doc = x ? dp.parseFromString(x, 'application/xhtml+xml') : null;
+          xhtmlTextCache.set(targetPath, doc);
+        }
+        const txt = (fragId && doc?.getElementById(fragId)?.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt) continue;
+        cues.push({
+          startMs: parseSmilTimeMs(audioEl.getAttribute('clipBegin')),
+          endMs: parseSmilTimeMs(audioEl.getAttribute('clipEnd')),
+          text: txt,
+        });
+      }
+    }
+    if (cues.length > 0) return { cues: cues.sort((a, b) => a.startMs - b.startMs), mode: 'smil' };
+  }
+
+  // Standard EPUB fallback: extract paragraphs from spine & distribute proportionally across book duration
+  const paragraphs = [];
+  for (const id of spineIds) {
+    const m = manifest.get(id);
+    if (!m || !/\.(xhtml|html|htm)$/i.test(m.href)) continue;
+    const html = await readEntryText(m.href);
+    if (!html) continue;
+    const doc = dp.parseFromString(html, 'text/html');
+    const blocks = doc.querySelectorAll('h1, h2, h3, h4, p, li, blockquote');
+    for (const el of blocks) {
+      const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t.length >= 2) paragraphs.push(t);
+    }
+  }
+  if (paragraphs.length === 0) throw new Error('No readable text found in EPUB');
+
+  const totalMs = Math.max(
+    (book && book.durationMs) || 0,
+    Number.isFinite(ui.audio.duration) ? Math.round(ui.audio.duration * 1000) : 0,
+    paragraphs.length * 4000
+  );
+  const totalChars = paragraphs.reduce((acc, s) => acc + s.length, 0) || 1;
+  let cursorMs = 0;
+  for (const text of paragraphs) {
+    const durMs = Math.max(800, Math.round((text.length / totalChars) * totalMs));
+    cues.push({ startMs: cursorMs, endMs: cursorMs + durMs, text });
+    cursorMs += durMs;
+  }
+  return { cues, mode: 'proportional' };
+}
+
 async function attachTranscriptToActiveBook(file) {
   const book = getActiveBook();
   if (!book) {
-    setToast('Open an audiobook first before attaching a transcript.', 'error');
+    setToast('Open an audiobook first before attaching a transcript or EPUB.', 'error');
     return;
   }
   try {
+    if (/\.epub$/i.test(file.name)) {
+      setToast(`Extracting ${file.name}…`);
+      const { cues, mode } = await parseEpubToCues(file, book);
+      book.transcript = cues;
+      book.transcriptName = file.name;
+      await idbPut(STORE_BOOKS, book);
+      state.lyricsMode = true;
+      state.activeCueIdx = -1;
+      renderStageCoverOrLyrics(book);
+      setToast(
+        mode === 'smil'
+          ? `Attached ${cues.length} exact SMIL-synced lines from ${file.name}`
+          : `Attached ${cues.length} EPUB paragraphs (approximate scroll sync)`,
+        'ok'
+      );
+      return;
+    }
     const text = await file.text();
     const cues = parseTranscriptFile(file.name, text);
     if (cues.length === 0) {
@@ -926,11 +1070,11 @@ function renderStageCoverOrLyrics(book) {
       const empty = document.createElement('div');
       empty.className = 'lyrics-empty';
       const msg = document.createElement('div');
-      msg.textContent = 'No synced transcript (.srt / .vtt / .lrc) attached to this book yet.';
+      msg.textContent = 'No synced transcript (.srt / .vtt / .lrc / .epub) attached yet.';
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'btn btn-sm btn-primary';
-      btn.textContent = '+ Attach .SRT / .VTT / .LRC';
+      btn.textContent = '+ Attach .SRT / .VTT / .LRC / .EPUB';
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         ui.subtitleInput.click();
@@ -2370,7 +2514,7 @@ function syncProgressUI() {
 
 // ---------------- Event Wiring ----------------
 // ---------------- ZIP Archive Extractor (local File & remote HTTP Range URL) ----------------
-async function extractZipEntriesFromReader(reader) {
+async function extractAllZipEntriesFromReader(reader, filterFn = null) {
   const tailLen = Math.min(reader.size, 65557);
   const tailStart = reader.size - tailLen;
   const tail = await reader.read(tailStart, reader.size - 1);
@@ -2410,11 +2554,15 @@ async function extractZipEntriesFromReader(reader) {
     p += 46 + nameLen + extraLen + commentLen;
 
     if (name.endsWith('/') || name.includes('__MACOSX/')) continue;
-    if (!/\.(mp3|m4b|m4a)$/i.test(name)) continue;
+    if (filterFn && !filterFn(name)) continue;
 
     entries.push({ name, method, compSize, uncompSize, localHeaderOff });
   }
   return entries;
+}
+
+async function extractZipEntriesFromReader(reader) {
+  return extractAllZipEntriesFromReader(reader, (name) => /\.(mp3|m4b|m4a)$/i.test(name));
 }
 
 async function readZipEntryFromReader(reader, entry) {
@@ -2583,7 +2731,7 @@ ui.subtitleInput.addEventListener('change', async () => {
 async function handleSelectedFiles(fileList) {
   const files = Array.from(fileList || []);
   if (files.length === 0) return;
-  const subs = files.filter((f) => /\.(srt|vtt|lrc)$/i.test(f.name));
+  const subs = files.filter((f) => /\.(srt|vtt|lrc|epub)$/i.test(f.name));
   const zips = files.filter((f) => /\.zip$/i.test(f.name) || f.type === 'application/zip');
   const mp3s = files.filter((f) => !subs.includes(f) && !zips.includes(f) && (/\.mp3$/i.test(f.name) || f.type === 'audio/mpeg'));
   const others = files.filter((f) => !subs.includes(f) && !zips.includes(f) && !mp3s.includes(f));
