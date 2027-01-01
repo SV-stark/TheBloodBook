@@ -1331,6 +1331,134 @@ input[type="range"].range::-moz-range-thumb {
   font-size: 1.08rem;
 }
 
+/* Free-Flow Full-Screen Reader with sticky bottom mini player ribbon */
+.reader-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 65;
+  background: #0d0f14;
+  display: flex;
+  flex-direction: column;
+}
+
+.reader-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 10px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(16, 19, 27, 0.94);
+  backdrop-filter: blur(10px);
+}
+
+.reader-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 28px 20px 120px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.reader-article {
+  max-width: 700px;
+  margin: 0 auto;
+  font-size: var(--reader-font, 1.06rem);
+  line-height: 1.78;
+  color: #e9e5dc;
+}
+
+.reader-article h2 {
+  font-size: 1.32em;
+  line-height: 1.3;
+  margin: 2em 0 0.7em;
+  color: #fff;
+  letter-spacing: -0.02em;
+}
+
+.reader-article p {
+  margin: 0 0 1.05em;
+  cursor: pointer;
+  border-left: 2px solid transparent;
+  padding-left: 10px;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.reader-article p:hover {
+  border-left-color: rgba(255, 255, 255, 0.18);
+}
+
+.reader-article p.is-current {
+  border-left-color: var(--accent);
+  color: #fff;
+}
+
+.mini-ribbon {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 66;
+  background: rgba(20, 23, 32, 0.97);
+  backdrop-filter: blur(14px);
+  border-top: 1px solid var(--border-strong);
+  padding: 0 12px calc(10px + env(safe-area-inset-bottom, 0px));
+  display: grid;
+  gap: 8px;
+}
+
+.mini-ribbon-progress {
+  height: 3px;
+  background: rgba(255, 255, 255, 0.12);
+  margin: 0 -12px;
+  overflow: hidden;
+}
+
+.mini-ribbon-progress > span {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--accent), #ff9b7b);
+}
+
+.mini-ribbon-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mini-ribbon-thumb {
+  width: 38px;
+  height: 38px;
+  border-radius: 7px;
+  object-fit: cover;
+  background: #1a1e29;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.mini-ribbon-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.mini-ribbon-title {
+  font-size: 0.84rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mini-ribbon-sub {
+  font-size: 0.74rem;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .hidden {
   display: none !important;
 }

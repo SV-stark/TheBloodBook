@@ -49,6 +49,22 @@ const ui = {
   cancelMapBtn: $('cancelMapBtn'),
   applyMapBtn: $('applyMapBtn'),
   mapRows: $('mapRows'),
+  openFreeFlowBtn: $('openFreeFlowBtn'),
+  readerOverlay: $('readerOverlay'),
+  closeReaderBtn: $('closeReaderBtn'),
+  readerChapterSelect: $('readerChapterSelect'),
+  readerFontDown: $('readerFontDown'),
+  readerFontUp: $('readerFontUp'),
+  readerJumpNowBtn: $('readerJumpNowBtn'),
+  readerScroll: $('readerScroll'),
+  readerArticle: $('readerArticle'),
+  miniRibbonBar: $('miniRibbonBar'),
+  miniRibbonThumb: $('miniRibbonThumb'),
+  miniRibbonTitle: $('miniRibbonTitle'),
+  miniRibbonSub: $('miniRibbonSub'),
+  miniBack15Btn: $('miniBack15Btn'),
+  miniPlayBtn: $('miniPlayBtn'),
+  miniFwd30Btn: $('miniFwd30Btn'),
   exportStateBtn: $('exportStateBtn'),
   importStateBtn: $('importStateBtn'),
   importInput: $('importInput'),
@@ -146,6 +162,7 @@ const state = {
   userSpeed: 1,
   lyricsMode: false,
   activeCueIdx: -1,
+  readerFontRem: Number(localStorage.getItem('bb_reader_font') || 1.06),
   smartRewind: localStorage.getItem('bb_smart_rewind') !== '0',
   voiceBoost: localStorage.getItem('bb_voice_boost') === '1',
   skipSilence: localStorage.getItem('bb_skip_silence') === '1',
@@ -1324,6 +1341,16 @@ function renderStageCoverOrLyrics(book) {
       });
       ui.coverFrame.append(mapBtn);
     }
+    const ffBtn = document.createElement('button');
+    ffBtn.type = 'button';
+    ffBtn.className = 'btn btn-sm';
+    ffBtn.style.cssText = 'position:absolute;top:8px;right:10px;padding:3px 9px;font-size:0.72rem;border-radius:999px;background:rgba(13,15,20,0.82);backdrop-filter:blur(6px);';
+    ffBtn.textContent = '📖 Free-Flow';
+    ffBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openFreeFlowReader();
+    });
+    ui.coverFrame.append(ffBtn);
     state.activeCueIdx = -1;
     syncLyricsHighlight(book);
     return;
@@ -2661,6 +2688,109 @@ function findChapterIndex(chapters, ms) {
   return idx;
 }
 
+function syncMiniRibbon(book, cur, dur) {
+  if (!ui.readerOverlay || ui.readerOverlay.classList.contains('hidden')) return;
+  const pct = dur > 0 ? Math.min(100, (cur / dur) * 100) : 0;
+  ui.miniRibbonBar.style.width = `${pct}%`;
+  ui.miniPlayBtn.textContent = ui.audio.paused ? '▶' : '❚❚';
+  if (!book) return;
+  ui.miniRibbonTitle.textContent = book.title;
+  const ch = book.chapters && book.chapters[state.activeChapterIdx];
+  ui.miniRibbonSub.textContent = `${fmtTime(cur)} / ${fmtTime(dur)}${ch ? ` · ${ch.title}` : ''}`;
+  // Softly mark current paragraph in Free-Flow without forcing scroll
+  if (Array.isArray(book.transcript) && book.transcript.length > 0) {
+    const ms = cur * 1000;
+    let idx = -1;
+    for (let i = 0; i < book.transcript.length; i++) {
+      if (ms >= book.transcript[i].startMs) idx = i;
+      else break;
+    }
+    ui.readerArticle.querySelectorAll('p.is-current').forEach((n) => n.classList.remove('is-current'));
+    const el = ui.readerArticle.querySelector(`p[data-cue-idx="${idx}"]`);
+    if (el) el.classList.add('is-current');
+  }
+}
+
+function renderFreeFlowContent(book, chapterFilterIdx = null) {
+  ui.readerArticle.style.setProperty('--reader-font', `${state.readerFontRem.toFixed(2)}rem`);
+  ui.readerArticle.innerHTML = '';
+
+  const hasEpub = Array.isArray(book.epubChapters) && book.epubChapters.length > 0;
+  if (hasEpub) {
+    ui.readerChapterSelect.classList.remove('hidden');
+    if (ui.readerChapterSelect.options.length !== book.epubChapters.length + 1) {
+      ui.readerChapterSelect.innerHTML = '';
+      const allOpt = document.createElement('option');
+      allOpt.value = '';
+      allOpt.textContent = 'All Chapters';
+      ui.readerChapterSelect.append(allOpt);
+      book.epubChapters.forEach((ec, i) => {
+        const opt = document.createElement('option');
+        opt.value = String(i);
+        opt.textContent = `${i + 1}. ${ec.heading.slice(0, 38)}`;
+        ui.readerChapterSelect.append(opt);
+      });
+    }
+    const showList = chapterFilterIdx !== null && chapterFilterIdx >= 0
+      ? [book.epubChapters[chapterFilterIdx]]
+      : book.epubChapters;
+    for (const ec of showList) {
+      if (!ec) continue;
+      const h = document.createElement('h2');
+      h.textContent = ec.heading;
+      ui.readerArticle.append(h);
+      for (const p of ec.paragraphs || []) {
+        const el = document.createElement('p');
+        el.textContent = typeof p === 'string' ? p : p.text;
+        ui.readerArticle.append(el);
+      }
+    }
+    return;
+  }
+
+  ui.readerChapterSelect.classList.add('hidden');
+  const cues = Array.isArray(book.transcript) ? book.transcript : [];
+  if (cues.length === 0) {
+    const empty = document.createElement('p');
+    empty.style.cssText = 'color:var(--text-dim);text-align:center;margin-top:60px;';
+    empty.textContent = 'Attach an .epub, .srt, .vtt, or .lrc file to read here while listening.';
+    ui.readerArticle.append(empty);
+    return;
+  }
+  cues.forEach((cue, i) => {
+    const el = document.createElement('p');
+    el.dataset.cueIdx = String(i);
+    el.textContent = cue.text;
+    el.addEventListener('click', () => {
+      if (cue.startMs > 0 || i === 0) seekBookGlobal(cue.startMs / 1000, true);
+    });
+    ui.readerArticle.append(el);
+  });
+}
+
+function openFreeFlowReader() {
+  const book = getActiveBook();
+  if (!book) {
+    setToast('Open an audiobook first.', 'error');
+    return;
+  }
+  ui.fxPopover.classList.add('hidden');
+  ui.miniRibbonThumb.innerHTML = '';
+  if (state.activeCoverUrl) {
+    const img = document.createElement('img');
+    img.src = state.activeCoverUrl;
+    img.alt = book.title;
+    img.className = 'mini-ribbon-thumb';
+    ui.miniRibbonThumb.append(img);
+  } else {
+    ui.miniRibbonThumb.textContent = book.format?.startsWith('mp3') ? '🎵' : '🎧';
+  }
+  renderFreeFlowContent(book, null);
+  ui.readerOverlay.classList.remove('hidden');
+  syncProgressUI();
+  pushOverlayHistory('reader');
+}
+
 function syncProgressUI() {
   const book = getActiveBook();
   if (!book) return;
@@ -2675,6 +2805,7 @@ function syncProgressUI() {
     ui.bookScrubber.value = dur > 0 ? String(Math.round((cur / dur) * 1000)) : '0';
   }
   syncLyricsHighlight(book);
+  syncMiniRibbon(book, cur, dur);
   ui.bookElapsed.textContent = fmtTime(cur);
   ui.bookTotal.textContent = fmtTime(dur);
   ui.bookPct.textContent = dur > 0 ? `${Math.round((cur / dur) * 100)}%` : '0%';
@@ -3036,13 +3167,44 @@ ui.playBtn.addEventListener('click', () => {
     ui.audio.pause();
   }
 });
+// Free-Flow Reader & sticky mini play/pause ribbon controls
+ui.openFreeFlowBtn.addEventListener('click', openFreeFlowReader);
+ui.closeReaderBtn.addEventListener('click', () => ui.readerOverlay.classList.add('hidden'));
+ui.readerChapterSelect.addEventListener('change', () => {
+  const book = getActiveBook();
+  if (!book) return;
+  const v = ui.readerChapterSelect.value;
+  renderFreeFlowContent(book, v === '' ? null : Number(v));
+  ui.readerScroll.scrollTop = 0;
+});
+ui.readerFontDown.addEventListener('click', () => {
+  state.readerFontRem = Math.max(0.82, state.readerFontRem - 0.08);
+  localStorage.setItem('bb_reader_font', String(state.readerFontRem));
+  ui.readerArticle.style.setProperty('--reader-font', `${state.readerFontRem.toFixed(2)}rem`);
+});
+ui.readerFontUp.addEventListener('click', () => {
+  state.readerFontRem = Math.min(1.65, state.readerFontRem + 0.08);
+  localStorage.setItem('bb_reader_font', String(state.readerFontRem));
+  ui.readerArticle.style.setProperty('--reader-font', `${state.readerFontRem.toFixed(2)}rem`);
+});
+ui.readerJumpNowBtn.addEventListener('click', () => {
+  const curEl = ui.readerArticle.querySelector('p.is-current');
+  if (curEl) curEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  else setToast('No timed paragraph marker at current position.');
+});
+ui.miniPlayBtn.addEventListener('click', () => ui.playBtn.click());
+ui.miniBack15Btn.addEventListener('click', () => ui.back15Btn.click());
+ui.miniFwd30Btn.addEventListener('click', () => ui.fwd30Btn.click());
+
 ui.audio.addEventListener('play', () => {
   ui.playBtn.textContent = '❚❚';
+  ui.miniPlayBtn.textContent = '❚❚';
   state.lastTickAt = performance.now();
   updateAudioFx();
 });
 ui.audio.addEventListener('pause', () => {
   ui.playBtn.textContent = '▶';
+  ui.miniPlayBtn.textContent = '▶';
   state.pausedAt = Date.now();
   state.lastTickAt = 0;
   persistPosition(true);
@@ -3377,6 +3539,7 @@ function closeAllOverlays() {
   ui.rightPane.classList.remove('open');
   ui.libraryOverlay.classList.add('hidden');
   ui.speedPopover.classList.add('hidden');
+  ui.readerOverlay.classList.add('hidden');
   setBottomNavActive('player');
 }
 

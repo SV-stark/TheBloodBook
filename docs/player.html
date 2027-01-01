@@ -161,6 +161,8 @@
                 <span>Skip Silence<small>Speeds through quiet gaps</small></span>
                 <input id="skipSilenceToggle" type="checkbox">
               </label>
+              <hr style="border:0;border-top:1px solid var(--border);margin:2px 0;">
+              <button id="openFreeFlowBtn" class="btn btn-sm" type="button" style="width:100%;">📖 Open Free-Flow Reader</button>
             </div>
           </div>
           <label class="vol-wrap">
@@ -320,6 +322,37 @@
       </div>
     </div>
   </div>
+
+  <!-- Free-Flow Reader Overlay with Sticky Mini Play/Pause Ribbon -->
+  <section id="readerOverlay" class="reader-overlay hidden" role="dialog" aria-label="Free-flow reader">
+    <header class="reader-top">
+      <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+        <button id="closeReaderBtn" class="btn btn-sm" type="button">← Player</button>
+        <select id="readerChapterSelect" class="select hidden" style="width:auto;max-width:210px;padding:5px 8px;font-size:0.8rem;"></select>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button id="readerFontDown" class="btn btn-sm" type="button" title="Smaller text">A−</button>
+        <button id="readerFontUp" class="btn btn-sm" type="button" title="Larger text">A+</button>
+        <button id="readerJumpNowBtn" class="btn btn-sm btn-ghost" type="button" title="Scroll to current narrator line">Sync</button>
+      </div>
+    </header>
+    <div id="readerScroll" class="reader-scroll">
+      <article id="readerArticle" class="reader-article"></article>
+    </div>
+    <footer class="mini-ribbon">
+      <div class="mini-ribbon-progress"><span id="miniRibbonBar"></span></div>
+      <div class="mini-ribbon-row">
+        <div id="miniRibbonThumb" class="mini-ribbon-thumb">🎧</div>
+        <div class="mini-ribbon-meta">
+          <div id="miniRibbonTitle" class="mini-ribbon-title">Not playing</div>
+          <div id="miniRibbonSub" class="mini-ribbon-sub"></div>
+        </div>
+        <button id="miniBack15Btn" class="btn btn-sm btn-icon" type="button" title="Back 15s">−15</button>
+        <button id="miniPlayBtn" class="btn btn-sm btn-primary btn-icon" type="button" title="Play / Pause">▶</button>
+        <button id="miniFwd30Btn" class="btn btn-sm btn-icon" type="button" title="Forward 30s">+30</button>
+      </div>
+    </footer>
+  </section>
 
   <!-- Mobile Bottom Navigation (Android Phone PWA) -->
   <nav id="bottomNav" class="bottom-nav" aria-label="Primary">
