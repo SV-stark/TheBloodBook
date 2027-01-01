@@ -1434,6 +1434,9 @@ async function addLocalFile(file) {
       year: parsed.year || '',
       durationMs: parsed.duration_ms || 0,
       chapters: parsed.chapters || [],
+      transcript: Array.isArray(parsed.lyrics) && parsed.lyrics.length > 0
+        ? parsed.lyrics.map((l) => ({ startMs: l.start_ms || 0, endMs: 0, text: l.text || '' }))
+        : undefined,
       coverBlob,
       positionSec: 0,
       playbackRate: 1,
@@ -1680,6 +1683,9 @@ async function addUrlBook(rawUrl, startDownload = false) {
       year: parsed.year || '',
       durationMs: parsed.duration_ms || 0,
       chapters: parsed.chapters || [],
+      transcript: Array.isArray(parsed.lyrics) && parsed.lyrics.length > 0
+        ? parsed.lyrics.map((l) => ({ startMs: l.start_ms || 0, endMs: 0, text: l.text || '' }))
+        : undefined,
       coverBlob,
       positionSec: 0,
       playbackRate: 1,
