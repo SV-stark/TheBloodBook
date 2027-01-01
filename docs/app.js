@@ -74,6 +74,8 @@ const ui = {
   readerMatchCount: $('readerMatchCount'),
   readerPrevMatch: $('readerPrevMatch'),
   readerNextMatch: $('readerNextMatch'),
+  readerFontSelect: $('readerFontSelect'),
+  readerWidthSelect: $('readerWidthSelect'),
   readerThemeSelect: $('readerThemeSelect'),
   readerWakeBtn: $('readerWakeBtn'),
   readerFontDown: $('readerFontDown'),
@@ -190,6 +192,8 @@ const state = {
   activeCueIdx: -1,
   readerFontRem: Number(localStorage.getItem('bb_reader_font') || 1.06),
   readerTheme: localStorage.getItem('bb_reader_theme') || 'dark',
+  readerFamily: localStorage.getItem('bb_reader_family') || 'sans',
+  readerWidth: Number(localStorage.getItem('bb_reader_width') || 700),
   autoSyncOnPause: localStorage.getItem('bb_auto_sync') === '1',
   activeTag: '',
   editingBookId: null,
@@ -1116,10 +1120,127 @@ async function recalibrateFromCue(cueIdx) {
 }
 
 async function parseEpubToCues(epubFile, book) {
+  const dp = new DOMParser();
+
+  // Primary: parse EPUB container, OPF metadata, spine chapters & SMIL via pure-Blood `epub` Wasm package!
+  let wasmEpub = null;
+  try {
+    const epubBytes = new Uint8Array(await epubFile.arrayBuffer());
+    if (epubBytes.byteLength <= 48 * 1024 * 1024 && state.wasm && typeof state.wasm.bb_parse_epub === 'function') {
+      wasmEpub = callWasmJson('bb_parse_epub', epubBytes, Math.min(8 * 1024 * 1024, epubBytes.byteLength * 4 + 65536));
+    }
+  } catch (err) {
+    console.warn('bb_parse_epub fallback to JS reader:', err);
+  }
+
+  if (wasmEpub && Array.isArray(wasmEpub.chapters) && wasmEpub.chapters.length > 0) {
+    const epubChapters = [];
+    for (const ch of wasmEpub.chapters) {
+      const doc = dp.parseFromString(ch.html || '', 'text/html');
+      const headingEl = doc.querySelector('h1, h2, title');
+      const baseName = (ch.path || ch.id || '').split('/').pop() || '';
+      const heading = (headingEl?.textContent || baseName).replace(/\s+/g, ' ').trim();
+      const paragraphs = [];
+      for (const el of doc.querySelectorAll('h1, h2, h3, h4, p, li, blockquote')) {
+        const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (t.length >= 2) paragraphs.push({ text: t, isHeading: /^H[1-4]$/.test(el.tagName) });
+      }
+      if (paragraphs.length > 0) {
+        epubChapters.push({
+          heading,
+          normKey: normalizeChapterKey(heading, book?.title || wasmEpub.title || ''),
+          hrefKey: normalizeChapterKey(baseName.replace(/\.(xhtml|html|htm)$/i, ''), book?.title || wasmEpub.title || ''),
+          paragraphs,
+          isMatter: isFrontOrBackMatter(heading) || (paragraphs.length <= 2 && isFrontOrBackMatter(baseName)),
+        });
+      }
+    }
+
+    // Check for EPUB3 SMIL Media Overlays returned by Blood Wasm
+    if (Array.isArray(wasmEpub.smil) && wasmEpub.smil.length > 0) {
+      const xhtmlByPath = new Map(wasmEpub.chapters.map((c) => [c.path, dp.parseFromString(c.html || '', 'application/xhtml+xml')]));
+      const smilCues = [];
+      for (const sm of wasmEpub.smil) {
+        const smilDir = sm.path.includes('/') ? sm.path.slice(0, sm.path.lastIndexOf('/')) : '';
+        const smilDoc = dp.parseFromString(sm.xml || '', 'application/xml');
+        for (const par of smilDoc.querySelectorAll('par')) {
+          const textEl = par.querySelector('text');
+          const audioEl = par.querySelector('audio');
+          if (!textEl || !audioEl) continue;
+          const [relFile, fragId] = (textEl.getAttribute('src') || '').split('#');
+          const targetPath = resolveZipPath(smilDir, relFile);
+          const doc = xhtmlByPath.get(targetPath);
+          const txt = (fragId && doc?.getElementById(fragId)?.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!txt) continue;
+          smilCues.push({
+            startMs: parseSmilTimeMs(audioEl.getAttribute('clipBegin')),
+            endMs: parseSmilTimeMs(audioEl.getAttribute('clipEnd')),
+            text: txt,
+          });
+        }
+      }
+      if (smilCues.length > 0) {
+        return {
+          cues: smilCues.sort((a, b) => a.startMs - b.startMs),
+          mode: 'smil (Blood Wasm)',
+          epubChapters: epubChapters.map((ec) => ({ heading: ec.heading, paragraphs: ec.paragraphs })),
+          chapterMap: [],
+        };
+      }
+    }
+
+    if (epubChapters.length > 0) {
+      const audioChapters = (book && Array.isArray(book.chapters) ? book.chapters : []).filter((c) => (c.end_ms || 0) > (c.start_ms || 0));
+      if (audioChapters.length > 0) {
+        const usedEpub = new Set();
+        let matchedCount = 0;
+        const mapping = audioChapters.map((ac) => {
+          if (isFrontOrBackMatter(ac.title)) return null;
+          const aKey = normalizeChapterKey(ac.title, book?.title || '');
+          let bestIdx = -1;
+          let bestScore = 0;
+          for (let i = 0; i < epubChapters.length; i++) {
+            if (usedEpub.has(i) || epubChapters[i].isMatter) continue;
+            const sc = Math.max(chapterMatchScore(aKey, epubChapters[i].normKey), chapterMatchScore(aKey, epubChapters[i].hrefKey));
+            if (sc > bestScore) { bestScore = sc; bestIdx = i; }
+          }
+          if (bestIdx >= 0 && bestScore >= 40) { usedEpub.add(bestIdx); matchedCount++; return bestIdx; }
+          return null;
+        });
+        if (matchedCount < 2) {
+          const storyAudio = audioChapters.map((ac, i) => ({ ac, i })).filter((x) => !isFrontOrBackMatter(x.ac.title));
+          const storyEpub = epubChapters.map((ec, i) => ({ ec, i })).filter((x) => !x.ec.isMatter);
+          const count = Math.min(storyAudio.length, storyEpub.length);
+          for (let k = 0; k < count; k++) mapping[storyAudio[k].i] = storyEpub[k].i;
+          matchedCount = count;
+        }
+        if (matchedCount > 0) {
+          const chapterCues = buildCuesFromChapterMap(audioChapters, epubChapters, mapping);
+          if (chapterCues.length > 0) {
+            return {
+              cues: chapterCues,
+              mode: `chapter (${matchedCount} matched via Blood Wasm)`,
+              epubChapters: epubChapters.map((ec) => ({ heading: ec.heading, paragraphs: ec.paragraphs })),
+              chapterMap: mapping,
+            };
+          }
+        }
+      }
+      const flat = epubChapters.flatMap((c) => c.paragraphs);
+      const totalMs = Math.max((book && book.durationMs) || 0, flat.length * 4000);
+      return {
+        cues: distributeParagraphsOverRange(flat, 0, totalMs),
+        mode: 'proportional (Blood Wasm)',
+        epubChapters: epubChapters.map((ec) => ({ heading: ec.heading, paragraphs: ec.paragraphs })),
+        chapterMap: [],
+      };
+    }
+  }
+
+  // Fallback: JS ZIP reader for non-standard EPUBs
   const reader = makeFileReader(epubFile);
   const allEntries = await extractAllZipEntriesFromReader(reader, (n) => /\.(xml|opf|xhtml|html|htm|smil)$/i.test(n));
   const entryMap = new Map(allEntries.map((e) => [e.name, e]));
-  const dp = new DOMParser();
 
   async function readEntryText(path) {
     const e = entryMap.get(path);
@@ -2933,10 +3054,23 @@ function openEditBookModal(bookId) {
   ui.editBookModal.classList.remove('hidden');
 }
 
+function applyReaderTypography() {
+  const fam = state.readerFamily === 'serif'
+    ? 'Georgia, "Iowan Old Style", "Palatino Linotype", serif'
+    : state.readerFamily === 'mono'
+      ? 'var(--mono)'
+      : 'var(--font)';
+  ui.readerArticle.style.setProperty('--reader-family', fam);
+  ui.readerArticle.style.setProperty('--reader-width', `${state.readerWidth}px`);
+  ui.readerArticle.style.setProperty('--reader-font', `${state.readerFontRem.toFixed(2)}rem`);
+  if (ui.readerFontSelect) ui.readerFontSelect.value = state.readerFamily;
+  if (ui.readerWidthSelect) ui.readerWidthSelect.value = String(state.readerWidth);
+}
+
 function renderFreeFlowContent(book, chapterFilterIdx = null) {
   ui.readerOverlay.dataset.theme = state.readerTheme || 'dark';
   ui.readerThemeSelect.value = state.readerTheme || 'dark';
-  ui.readerArticle.style.setProperty('--reader-font', `${state.readerFontRem.toFixed(2)}rem`);
+  applyReaderTypography();
   ui.readerArticle.innerHTML = '';
 
   const hasEpub = Array.isArray(book.epubChapters) && book.epubChapters.length > 0;
@@ -3524,6 +3658,16 @@ ui.readerThemeSelect.addEventListener('change', () => {
   state.readerTheme = ui.readerThemeSelect.value;
   localStorage.setItem('bb_reader_theme', state.readerTheme);
   ui.readerOverlay.dataset.theme = state.readerTheme;
+});
+ui.readerFontSelect?.addEventListener('change', () => {
+  state.readerFamily = ui.readerFontSelect.value;
+  localStorage.setItem('bb_reader_family', state.readerFamily);
+  applyReaderTypography();
+});
+ui.readerWidthSelect?.addEventListener('change', () => {
+  state.readerWidth = Number(ui.readerWidthSelect.value);
+  localStorage.setItem('bb_reader_width', String(state.readerWidth));
+  applyReaderTypography();
 });
 ui.readerWakeBtn.addEventListener('click', toggleWakeLock);
 ui.readerSearchToggle.addEventListener('click', () => {

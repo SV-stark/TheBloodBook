@@ -291,3 +291,14 @@ test "parse id3v2.3 sylt synchronized lyrics" {
     assert l1.start_ms == 4500
     assert l1.text == "Second line"
 }
+
+test "roundtrip epub through blood epub package" {
+    let ch = epub.Chapter.Input {
+        title: "Chapter One",
+        xhtml: std.bytes.of_str("<html><body><h1>Chapter One</h1><p>Hello from pure Blood EPUB.</p></body></html>"),
+    }
+    let bytes = epub.encode(epub.Metadata { title: "Demo Book", creators: ["Ada"] }, [ch])?
+    let opened = epub.Book.open(bytes.view_of())?
+    assert opened.metadata().title == "Demo Book"
+    assert opened.chapters().len() == 1
+}

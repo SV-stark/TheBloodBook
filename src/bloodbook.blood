@@ -1252,5 +1252,68 @@ pub fn bb_parse_mp3_duration(data: [u8], file_size_lo: u32, file_size_hi: u32) -
     parse_mp3_duration_ms(data, total).to_u32()
 }
 
+// Parse an EPUB archive using the pure-Blood `epub` package (`container.xml`, OPF metadata, manifest,
+// validated XHTML spine chapters, and any SMIL media overlays).
+// Returns JSON byte length written (or required size if > out.len(); 0 on invalid EPUB).
+@export("bb_parse_epub")
+pub fn bb_parse_epub(data: [u8], mut out: [u8]) -> u32 {
+    let book_res = try { epub.Book.open(data)? }
+    let .Ok(book) = book_res else { return 0 }
+    let m = book.metadata()
+    let author = if !m.creators.is_empty() { m.creators[0].clone() } else { "" }
+
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    buf.push_str("{\"title\":")
+    push_json_escaped(mut buf, m.title)
+    buf.push_str(",\"author\":")
+    push_json_escaped(mut buf, author)
+    buf.push_str(",\"language\":")
+    push_json_escaped(mut buf, m.language)
+    buf.push_str(",\"publisher\":")
+    push_json_escaped(mut buf, m.publisher)
+    buf.push_str(",\"date\":")
+    push_json_escaped(mut buf, m.date)
+    buf.push_str(",\"chapters\":[")
+    let chs = book.chapters()
+    let ci: u64 = 0
+    while ci < chs.len() {
+        if ci > 0 { buf.push_byte(44) }
+        let ch_path = chs[ci].path.clone()
+        let ch_id = chs[ci].id.clone()
+        let ch_html = bytes_to_lossy_utf8(chs[ci].bytes.view_of(), 0, chs[ci].bytes.len())
+        buf.push_str("{\"id\":")
+        push_json_escaped(mut buf, ch_id)
+        buf.push_str(",\"path\":")
+        push_json_escaped(mut buf, ch_path)
+        buf.push_str(",\"html\":")
+        push_json_escaped(mut buf, ch_html)
+        buf.push_byte(125)
+        ci = ci + 1
+    }
+    buf.push_str("],\"smil\":[")
+    let items = book.manifest()
+    let si: u64 = 0
+    let smil_written: u64 = 0
+    while si < items.len() {
+        if items[si].media_type == "application/smil+xml" {
+            let spath = items[si].path.clone()
+            let sres = try { book.read_resource(spath)? }
+            if sres is .Ok(sbytes) {
+                if smil_written > 0 { buf.push_byte(44) }
+                let sxml = bytes_to_lossy_utf8(sbytes.view_of(), 0, sbytes.len())
+                buf.push_str("{\"path\":")
+                push_json_escaped(mut buf, spath)
+                buf.push_str(",\"xml\":")
+                push_json_escaped(mut buf, sxml)
+                buf.push_byte(125)
+                smil_written = smil_written + 1
+            }
+        }
+        si = si + 1
+    }
+    buf.push_str("]}")
+    write_out(buf.view_of(), mut out)
+}
+
 // Entry stub for standalone `blood build` if needed.
 pub fn main() -> u8 { 0 }
