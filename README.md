@@ -1,86 +1,105 @@
-# TheBloodBook
-
-A Flow-inspired, local-first **M4B & MP3 audiobook player** powered by a tiny **Blood WebAssembly** binary (`docs/bloodbook.wasm`, **~49 KB**) and a zero-framework installable **Progressive Web App (PWA)** hosted directly from `/docs` (GitHub Pages ready).
-
-> **Zero uploads. Zero backend. Zero tracking.**  
-> Your audiobooks stay on your device or stream directly from your own CORS-enabled HTTP Range URL.
+<div align="center">
+  <img src="docs/icon.svg" alt="TheBloodBook logo" width="84" height="84">
+  <h1>TheBloodBook</h1>
+  <p><strong>A privacy-first, offline-capable M4B &amp; MP3 audiobook player powered by Blood WebAssembly.</strong></p>
+  <p>
+    <a href="https://sv-stark.github.io/TheBloodBook/">Live Site</a> ·
+    <a href="https://sv-stark.github.io/TheBloodBook/player.html">Launch Player</a> ·
+    <a href="#features">Features</a> ·
+    <a href="#architecture">Architecture</a> ·
+    <a href="#development">Development</a>
+  </p>
+  <p>
+    <a href="https://github.com/SV-stark/TheBloodBook/actions/workflows/check.yml"><img src="https://github.com/SV-stark/TheBloodBook/actions/workflows/check.yml/badge.svg" alt="Check PWA &amp; Wasm"></a>
+    <a href="https://github.com/SV-stark/TheBloodBook/actions/workflows/pages.yml"><img src="https://github.com/SV-stark/TheBloodBook/actions/workflows/pages.yml/badge.svg" alt="Deploy GitHub Pages"></a>
+    <img src="https://img.shields.io/badge/wasm_core-~49_KB-e85d4a" alt="Wasm core size">
+    <img src="https://img.shields.io/badge/PWA-offline_ready-38b87c" alt="PWA offline ready">
+    <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License">
+  </p>
+</div>
 
 ---
 
+TheBloodBook runs entirely inside your browser with **zero server uploads, zero backend dependencies, and zero tracking**. Inspired by local-first readers like [Flow](https://www.flowoss.com/), it pairs a **~49 KB Blood WebAssembly** parser with a zero-framework Progressive Web App hosted directly from `/docs`.
+
 ## Features
 
-- **100% Local & Private**
-  - Open local `.m4b` or `.mp3` files via file picker or drag-and-drop.
-  - Audio streams via `URL.createObjectURL(file)` — never uploaded to any server.
-  - Optionally caches books in the browser's **Origin Private File System (OPFS)** for full offline playback.
-- **Blood WebAssembly Binary Parser (`src/bloodbook.blood`)**
-  - `bb_parse_atom_header`: walks top-level MP4 boxes (`ftyp`, `moov`, `mdat`, 32-bit and 64-bit extended sizes).
-  - `bb_parse_moov`: extracts `mvhd` duration (v0/v1), `ilst` metadata (`©nam`, `©ART`, `aART`, `©alb`, `©wrt`/`©nrt`, `©day`), `covr` cover art offset/MIME (`image/jpeg`, `image/png`), **Nero `chpl` chapters**, and **QuickTime `chap` / `text` / `sbtl` chapter tracks** (`tref` + `stts` + `stsc` + `stsz` + `stco`/`co64`).
-  - `bb_decode_qt_text`: decodes UTF-8 and UTF-16 QuickTime chapter title samples from `mdat`.
-  - `bb_parse_id3`: extracts MP3 ID3v2.3/2.4 metadata (`TIT2`, `TPE1`, `TALB`, `TYER`/`TDRC`) and embedded `APIC` cover art.
-- **Resumable HTTP Range URLs**
-  - Streams remote `.m4b` / `.mp3` files directly in `<audio>`.
-  - Probes `206 Partial Content`, `ETag`, and CORS headers.
-  - Parses metadata, cover art, and chapters via byte-range requests (reads only the `moov` atom + chapter samples instead of downloading the entire audiobook).
-  - Pause/resume offline download into **OPFS** using `Range: bytes=<offset>-` and `If-Range: <etag>`.
-- **Full-Screen Library Grid View**
-  - Cover-art shelf with progress bars, source badges (`LOCAL` / `OPFS` / `URL`), live search (title/author), source filter pills, sort (`Recently Added`, `Title A–Z`, `Progress`), and per-book delete (cleans up IndexedDB + bookmarks + OPFS cache).
-- **Audiobook Listening Experience**
-  - Dual **book-wide** and **chapter-relative** progress scrubbers.
-  - **Custom speed selector**: slider + numeric input (`0.50×`–`4.00×`, step `0.05×`, `preservesPitch = true`), `−`/`+` nudge buttons, quick presets (`0.75×`–`2.5×`), saved per book.
-  - Filterable chapter list, timestamped **bookmarks & notes**, and portable **JSON backup export/import**.
-  - **Sleep timer** (`15m`, `30m`, `45m`, `60m`, or **End of chapter**).
-  - **Media Session API** for OS lock-screen / headset controls & cover art.
-  - **Keyboard shortcuts**: `Space` (play/pause), `←` (−15s), `→` (+30s), `[` (previous chapter), `]` (next chapter).
-- **Installable Offline PWA**
-  - Zero external JS frameworks or CDN fonts.
-  - Service Worker (`docs/sw.js`) caches the app shell with stale-while-revalidate while never intercepting cross-origin audio/Range requests.
+- **Local-First & Private** — Open `.m4b` or `.mp3` files from disk via drag-and-drop or file picker. Audio streams directly through `URL.createObjectURL(file)` and never leaves your device.
+- **Full Chapter & Metadata Support (in Blood Wasm)** — Parses MP4/M4B container metadata (`mvhd`, `ilst`, `covr`), **Nero `chpl` chapters**, **QuickTime `chap` / `text` / `sbtl` chapter tracks**, and MP3 **ID3v2.3/2.4** tags (`TIT2`, `TPE1`, `TALB`, `TYER`/`TDRC`, `APIC`).
+- **Resumable HTTP Range URLs** — Paste any CORS-enabled `206 Partial Content` URL to stream immediately, inspect only the `moov` atom and chapter samples via byte-range requests, and optionally pause/resume offline caching into **OPFS** using `Range` + `If-Range` (`ETag`).
+- **Library Grid View** — Full-screen cover-art shelf with progress indicators, source badges (`LOCAL`, `OPFS`, `URL`), live search, source filters, sorting, and one-click deletion (including OPFS cache cleanup).
+- **Precision Playback Controls** — Dual book-wide and chapter-relative scrubbers, custom speed popover (`0.50×`–`4.00×`, `0.05×` step, `preservesPitch = true`), `−15s` / `+30s` skip, sleep timer (fixed duration or end of chapter), keyboard shortcuts, and **Media Session API** integration.
+- **Bookmarks & Portable Backups** — Save timestamped notes tied to chapters, persist positions automatically in IndexedDB, and export/import your library state as JSON.
+- **Adaptive Multi-Device PWA** — Responsive layout tailored for desktop, tablet, and Android phones with stale-while-revalidate Service Worker caching and `navigator.storage.persist()`.
+
+### Device-Adaptive Layout
+
+| Platform | Experience |
+| :--- | :--- |
+| **Desktop (`> 1024px`)** | 3-pane workspace (Library, Now Playing, Chapters/Bookmarks), drag-and-drop, hover actions, keyboard shortcuts (`Space`, `←`, `→`, `[`, `]`). |
+| **Tablet (`681px–1024px`)** | 2-pane split (Now Playing + Chapters/Bookmarks) with slide-over Library drawer. |
+| **Android Phone (`≤ 680px`)** | Compact single-column stage, thumb-friendly bottom navigation (**Player**, **Library**, **Chapters**, **Notes**), enlarged touch targets, safe-area insets, and hardware Back-button overlay handling. |
 
 ---
 
 ## Architecture
+
+One unified byte-range adapter feeds local files, cached OPFS files, and remote HTTP Range URLs into the same Blood WebAssembly core:
 
 ```text
   Local File (File.slice) ──┐
   OPFS Offline Cache      ──┼──▶ JS Byte-Range Adapter ──▶ bloodbook.wasm (Blood)
   HTTP 206 Range URL      ──┘                                     │
                                                                   ▼
-                                               <audio> + IndexedDB + MediaSession
+                                             <audio> + IndexedDB + MediaSession
 ```
 
-- **State & metadata** live in IndexedDB (`thebloodbook-db`: `books` & `bookmarks` stores).
-- **Audio binaries** live in OPFS (for offline listening) or stream directly via `ObjectURL` / HTTP Range.
-- **Parsing** runs purely inside `docs/bloodbook.wasm` using `blood_alloc` / `blood_free` over Wasm linear memory.
+### WebAssembly Exports (`src/bloodbook.blood`)
+
+| Export | Purpose |
+| :--- | :--- |
+| `bb_parse_atom_header` | Reads 32-bit and 64-bit extended MP4 box headers (`type`, `size`, `header_len`). |
+| `bb_parse_moov` | Parses `mvhd`, `ilst` tags, `covr` cover art slice, Nero `chpl` chapters, and QuickTime `chap` sample ranges (`chap_track`). |
+| `bb_decode_qt_text` | Decodes UTF-8 and UTF-16 QuickTime chapter title samples from `mdat`. |
+| `bb_parse_id3` | Parses MP3 ID3v2.3/2.4 metadata frames and embedded `APIC` artwork slices. |
+
+Memory is transferred across the boundary via `blood_alloc` / `blood_free` on Wasm linear memory.
 
 ---
 
-## Project Layout
+## Project Structure
 
 ```text
-package.blood            # Pure-std Blood manifest (declares Wasm @export symbols)
+.github/workflows/
+  check.yml              # CI validation (PWA assets, JS syntax, WebAssembly.validate)
+  pages.yml              # Automated GitHub Pages deployment from ./docs
+package.blood            # Pure-std Blood package manifest & exported symbol allowlist
 src/
-  bloodbook.blood        # MP4/M4B (Nero chpl + QuickTime chap) & ID3v2 parser
-  bloodbook_tests.blood  # Unit tests
-docs/                    # GitHub Pages root (landing page + live PWA)
-  index.html             # Fast-loading landing page
-  player.html            # Full audiobook player PWA
+  bloodbook.blood        # MP4/M4B & ID3v2 binary parser
+  bloodbook_tests.blood  # Unit test suite
+docs/                    # GitHub Pages root (landing page + installable PWA)
+  index.html             # Landing page
+  player.html            # Web audiobook player
+  app.js                 # Host shim (byte ranges, OPFS, IndexedDB, Media Session, UI)
+  styles.css             # Responsive dark-editorial stylesheet (zero frameworks)
   bloodbook.wasm         # Compiled Blood WebAssembly (~49 KB)
-  app.js                 # Thin JS host shim (byte ranges, OPFS, IndexedDB, UI)
-  styles.css             # Dark-editorial CSS (zero frameworks)
-  sw.js                  # Offline Service Worker
-  manifest.webmanifest   # PWA manifest
-  icon.svg               # App icon
-build.ps1                # Run Blood tests + rebuild docs/bloodbook.wasm
+  sw.js                  # Offline Service Worker (stale-while-revalidate)
+  manifest.webmanifest   # Web App Manifest
+  icon.svg               # Vector app icon
+build.ps1                # Run Blood tests and rebuild docs/bloodbook.wasm
 LICENSE                  # MIT License
 README.md
 ```
 
 ---
 
-## Requirements & Local Development
+## Development
 
-- [Blood](https://github.com/anomalyco/blood) toolchain (tested with `blood 0.0.30`) to modify/rebuild the Wasm parser.
-- Any static HTTP server to run `/docs` locally (required for WebAssembly & Service Workers; `file://` will not work).
+### Prerequisites
+- [Blood](https://github.com/anomalyco/blood) toolchain (built and verified with `blood 0.0.30`) to edit or recompile the parser.
+- Any static HTTP server to serve `/docs` locally (required for WebAssembly and Service Workers).
+
+### Build & Run Locally
 
 ```powershell
 # Run Blood unit tests and rebuild docs/bloodbook.wasm
@@ -90,47 +109,55 @@ README.md
 python -m http.server 8080 -d docs
 ```
 
-Then open:
-- Landing page: `http://localhost:8080/`
-- Player PWA: `http://localhost:8080/player.html`
+Open:
+- **Landing Page:** `http://localhost:8080/`
+- **Player PWA:** `http://localhost:8080/player.html`
 
-You can also pre-load a URL via query parameter:
-`http://localhost:8080/player.html?url=https%3A%2F%2Fexample.com%2Fbook.m4b`
+You can also open a remote audiobook directly via query parameter:
 
----
-
-## Deploying to GitHub Pages
-
-1. Push this repository to GitHub.
-2. Go to **Settings → Pages**.
-3. Under **Build and deployment**, set:
-   - **Source:** `Deploy from a branch`
-   - **Branch:** `main`
-   - **Folder:** `/docs`
-4. Save — both the landing page and the installable PWA player will be live with zero CI build step.
+```text
+http://localhost:8080/player.html?url=https%3A%2F%2Fexample.com%2Fbook.m4b
+```
 
 ---
 
-## URL Hosting Requirements (CORS & Range)
+## Deployment (GitHub Pages)
 
-For a remote `.m4b` or `.mp3` URL to support client-side chapter parsing and resumable OPFS downloads, the server must:
-1. Respond with **`206 Partial Content`** to `Range: bytes=...` requests (`Accept-Ranges: bytes`).
-2. Send CORS headers:
-   - `Access-Control-Allow-Origin: *` (or your origin)
-   - `Access-Control-Allow-Headers: Range, Content-Type, If-None-Match, If-Range`
-   - `Access-Control-Expose-Headers: Content-Length, Content-Range, Content-Disposition, ETag, Accept-Ranges`
-3. Provide a stable `ETag` (recommended) so interrupted OPFS downloads safely verify the file before appending.
+This repository deploys `./docs` automatically via [`.github/workflows/pages.yml`](.github/workflows/pages.yml) on every push to `main`.
+
+To enable it on a fork:
+1. Open **Settings → Pages**.
+2. Set **Build and deployment → Source** to **GitHub Actions**.
+3. Push to `main` (or trigger **Deploy GitHub Pages** manually from the **Actions** tab).
+
+---
+
+## Hosting Requirements for Remote URLs
+
+To support client-side chapter parsing and resumable OPFS offline downloads, remote hosts must:
+
+1. Support byte-range requests (`Accept-Ranges: bytes`, returning **`206 Partial Content`**).
+2. Return CORS headers:
+   ```http
+   Access-Control-Allow-Origin: *
+   Access-Control-Allow-Headers: Range, Content-Type, If-None-Match, If-Range
+   Access-Control-Expose-Headers: Content-Length, Content-Range, Content-Disposition, ETag, Accept-Ranges
+   ```
+3. Provide a stable `ETag` (recommended) so interrupted OPFS downloads can safely validate file integrity before resuming.
+
+> Servers without CORS headers can still stream via plain `<audio src="...">`, but browser security blocks byte-range chapter parsing and offline OPFS caching.
 
 ---
 
 ## Limitations
 
-- **DRM-free files only:** Standard `.m4b` and `.mp3` work; encrypted formats (e.g., Audible `.aax`) are not supported.
-- **Browser storage quotas:** OPFS handles large files well on desktop Chromium/Firefox; iOS Safari is stricter about evicting cached site storage unless installed to the Home Screen.
-- **Non-CORS URLs:** Can still play via plain `<audio src="...">`, but browser security blocks `fetch()` Range chapter parsing and offline OPFS caching.
+- **DRM-free files only:** Standard `.m4b` and `.mp3` are supported; encrypted formats (e.g., Audible `.aax`) cannot be played.
+- **CarPlay & Android Auto:** Audio playback, track metadata, cover art, and steering-wheel controls work over Bluetooth/USB via Media Session API. Full browsable in-dash app templates are restricted by Apple and Google to native apps.
+- **Browser storage limits:** OPFS handles large audiobooks well on desktop Chromium/Firefox and Android Chrome (with `storage.persist()`). iOS Safari may evict cached site storage unless installed to the Home Screen.
+- **Sequential QuickTime chapter fetches:** Nero `chpl` chapters require zero extra requests after loading `moov`. QuickTime `chap` tracks currently fetch one tiny HTTP Range request per chapter sample.
 
 ---
 
 ## License
 
-Released under the [MIT License](./LICENSE).
+Licensed under the [MIT License](LICENSE).
