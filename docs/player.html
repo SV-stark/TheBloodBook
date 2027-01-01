@@ -166,6 +166,14 @@
                 <span>Skip Silence<small>Speeds through quiet gaps</small></span>
                 <input id="skipSilenceToggle" type="checkbox">
               </label>
+              <label class="fx-toggle">
+                <span>Auto-evict finished<small>Delete OPFS cache at ≥98% (keeps notes)</small></span>
+                <input id="autoEvictToggle" type="checkbox">
+              </label>
+              <label class="fx-toggle">
+                <span>Stream-only ZIP<small>Don't cache remote ZIP tracks to OPFS</small></span>
+                <input id="zipStreamOnlyToggle" type="checkbox">
+              </label>
               <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:0.82rem;">
                 <span>Skip step</span>
                 <select id="skipIntervalSelect" class="select" style="width:auto;padding:4px 6px;font-size:0.78rem;">
@@ -274,6 +282,11 @@
       <div class="stat-card"><div id="statHours" class="stat-val">0.0h</div><div class="stat-lbl">Listened</div></div>
       <div class="stat-card"><div id="statStreak" class="stat-val">0d</div><div class="stat-lbl">Streak</div></div>
       <div class="stat-card"><div id="statFinished" class="stat-val">0</div><div class="stat-lbl">Finished</div></div>
+    </div>
+    <div id="storageBar" class="offline-box" style="margin:0 0 14px;">
+      <span id="storageUsageText" style="color:var(--text-dim);">Checking storage…</span>
+      <button id="clearAllCacheBtn" class="btn btn-sm" type="button" title="Deletes offline OPFS audio files only; keeps progress, bookmarks, notes, and covers">Clear Audio Cache</button>
+      <div class="offline-progress"><span id="storageUsageMeter"></span></div>
     </div>
     <div id="continueRow" class="continue-row hidden">
       <div class="continue-title">Continue Listening</div>
