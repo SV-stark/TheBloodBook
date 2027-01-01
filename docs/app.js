@@ -182,6 +182,7 @@ const state = {
   lastTickAt: 0,
   userSpeed: 1,
   lyricsMode: false,
+  resyncMode: false,
   activeCueIdx: -1,
   readerFontRem: Number(localStorage.getItem('bb_reader_font') || 1.06),
   readerTheme: localStorage.getItem('bb_reader_theme') || 'dark',
@@ -1014,20 +1015,95 @@ function chapterMatchScore(audioNorm, epubNorm) {
   return Math.round((hits / Math.max(aTokens.size, eTokens.size)) * 60);
 }
 
-function distributeParagraphsOverRange(paragraphs, startMs, endMs) {
+function isSceneBreakText(text) {
+  return /^[\s*•·.\-—_#◆◇~]+$/.test((text || '').trim()) && (text || '').trim().length > 0;
+}
+
+function estimateSpeechWeight(text, isHeading = false) {
+  const s = (text || '').trim();
+  if (!s) return 0.5;
+  if (isSceneBreakText(s)) return 4.2; // ~2s dramatic scene-break pause
+
+  const words = s.split(/\s+/).filter(Boolean).length;
+  const alphaChars = (s.match(/[a-zA-Z]/g) || []).length;
+  const digits = (s.match(/\d/g) || []).length;
+  const sentenceEnds = (s.match(/[.!?]+/g) || []).length;
+  const clauseBreaks = (s.match(/[;:—…–]+/g) || []).length;
+  const commas = (s.match(/,/g) || []).length;
+
+  // Model spoken duration: words dominate, long words add modest syllable weight, punctuation adds real pauses
+  let w = (words * 1.0) + (alphaChars * 0.065) + (digits * 0.65);
+  w += (sentenceEnds * 1.15) + (clauseBreaks * 0.55) + (commas * 0.25);
+  w += 1.1; // natural paragraph-end breath beat
+
+  if (isHeading) {
+    w = (w * 1.25) + 2.4; // narrators read chapter titles slower + pause before body
+  }
+  return Math.max(1.2, w);
+}
+
+function distributeParagraphsOverRange(paragraphs, startMs, endMs, chapterIdx = -1) {
   const out = [];
   const chDur = Math.max(1000, endMs - startMs);
-  const totalWeight = paragraphs.reduce((acc, p) => acc + Math.max(25, p.text.length), 0) || 1;
+  const weights = paragraphs.map((p) => {
+    const text = typeof p === 'string' ? p : p.text;
+    const isHeading = typeof p === 'string' ? false : Boolean(p.isHeading);
+    return estimateSpeechWeight(text, isHeading);
+  });
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0) || 1;
   let cursor = startMs;
-  for (const p of paragraphs) {
-    const w = Math.max(25, p.text.length);
-    const dur = Math.max(p.isHeading ? 1200 : 600, (w / totalWeight) * chDur);
+  for (let i = 0; i < paragraphs.length; i++) {
+    const p = paragraphs[i];
+    const text = typeof p === 'string' ? p : p.text;
+    const dur = (weights[i] / totalWeight) * chDur;
     const s = Math.round(cursor);
-    const e = Math.round(Math.min(endMs, cursor + dur));
-    out.push({ startMs: s, endMs: Math.max(s + 200, e), text: p.text });
+    const e = Math.round(i + 1 === paragraphs.length ? endMs : Math.min(endMs, cursor + dur));
+    out.push({ startMs: s, endMs: Math.max(s + 200, e), text, chapterIdx });
     cursor += dur;
   }
   return out;
+}
+
+async function recalibrateFromCue(cueIdx) {
+  const book = getActiveBook();
+  if (!book || !Array.isArray(book.transcript) || !book.transcript[cueIdx]) return;
+  const nowMs = Math.round(getGlobalTimeSec(book) * 1000);
+  const anchor = book.transcript[cueIdx];
+  const chIdx = anchor.chapterIdx;
+
+  let chStartMs = 0;
+  let chEndMs = book.durationMs || Math.round((ui.audio.duration || 0) * 1000);
+  const cues = book.transcript;
+  let groupStart = 0;
+  let groupEnd = cues.length;
+
+  if (chIdx !== undefined && chIdx >= 0 && Array.isArray(book.chapters) && book.chapters[chIdx]) {
+    chStartMs = book.chapters[chIdx].start_ms || 0;
+    chEndMs = book.chapters[chIdx].end_ms || chEndMs;
+    groupStart = cues.findIndex((c) => c.chapterIdx === chIdx);
+    groupEnd = cues.length;
+    for (let i = groupStart; i < cues.length; i++) {
+      if (cues[i].chapterIdx !== chIdx) {
+        groupEnd = i;
+        break;
+      }
+    }
+  }
+
+  const safeNow = Math.max(chStartMs + 100, Math.min(chEndMs - 500, nowMs));
+  const before = cues.slice(groupStart, cueIdx).map((c) => ({ text: c.text, isHeading: false }));
+  const after = cues.slice(cueIdx, groupEnd).map((c) => ({ text: c.text, isHeading: false }));
+
+  const newBefore = before.length > 0 ? distributeParagraphsOverRange(before, chStartMs, safeNow, chIdx) : [];
+  const newAfter = distributeParagraphsOverRange(after, safeNow, chEndMs, chIdx);
+
+  cues.splice(groupStart, groupEnd - groupStart, ...newBefore, ...newAfter);
+  book.transcript = cues;
+  await idbPut(STORE_BOOKS, book);
+  state.resyncMode = false;
+  state.activeCueIdx = -1;
+  renderStageCoverOrLyrics(book);
+  setToast('Re-synced remaining chapter paragraphs from here.', 'ok');
 }
 
 async function parseEpubToCues(epubFile, book) {
@@ -1209,7 +1285,7 @@ function buildCuesFromChapterMap(audioChapters, epubChapters, mapping) {
     const ac = audioChapters[i];
     const eIdx = mapping[i];
     if (eIdx === null || eIdx === undefined || !epubChapters[eIdx]) continue;
-    const distributed = distributeParagraphsOverRange(epubChapters[eIdx].paragraphs, ac.start_ms, ac.end_ms);
+    const distributed = distributeParagraphsOverRange(epubChapters[eIdx].paragraphs, ac.start_ms, ac.end_ms, i);
     chapterCues.push(...distributed);
   }
   return chapterCues.sort((a, b) => a.startMs - b.startMs);
@@ -1361,7 +1437,11 @@ function renderStageCoverOrLyrics(book) {
       line.textContent = cue.text;
       line.addEventListener('click', (e) => {
         e.stopPropagation();
-        seekBookGlobal(cue.startMs / 1000, true);
+        if (state.resyncMode) {
+          recalibrateFromCue(i);
+        } else {
+          seekBookGlobal(cue.startMs / 1000, true);
+        }
       });
       scroller.append(line);
     });
@@ -1391,6 +1471,19 @@ function renderStageCoverOrLyrics(book) {
       openFreeFlowReader();
     });
     ui.coverFrame.append(ffBtn);
+    const resyncBtn = document.createElement('button');
+    resyncBtn.type = 'button';
+    resyncBtn.className = `btn btn-sm${state.resyncMode ? ' btn-primary' : ''}`;
+    resyncBtn.style.cssText = 'position:absolute;top:8px;left:10px;padding:3px 9px;font-size:0.72rem;border-radius:999px;backdrop-filter:blur(6px);';
+    resyncBtn.textContent = state.resyncMode ? 'Tap spoken line…' : '◎ Re-sync';
+    resyncBtn.title = 'Tap the line you currently hear to re-calibrate chapter timing';
+    resyncBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.resyncMode = !state.resyncMode;
+      renderStageCoverOrLyrics(book);
+      if (state.resyncMode) setToast('Tap the paragraph you currently hear to re-sync.');
+    });
+    ui.coverFrame.append(resyncBtn);
     state.activeCueIdx = -1;
     syncLyricsHighlight(book);
     return;
