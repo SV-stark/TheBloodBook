@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>TheBloodBook — Local-First M4B &amp; MP3 Audiobook Player</title>
-  <meta name="description" content="A fast, privacy-first PWA audiobook player powered by Blood WebAssembly. Play local M4B/MP3 files or resumable HTTP Range URLs with zero server uploads.">
+  <title>TheBloodBook — Local-First Audiobook Player &amp; EPUB Immersion Reader</title>
+  <meta name="description" content="A zero-backend, offline-capable M4B/MP3 audiobook player and EPUB Immersion Reader powered by pure Blood WebAssembly. Zero uploads, embedded chapters, resumable URLs, Free-Flow reader, and installable PWA.">
   <meta name="theme-color" content="#0d0f14">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -24,7 +24,9 @@
       </a>
       <nav class="nav-links">
         <a href="#features">Features</a>
+        <a href="#reading">Immersion Reading</a>
         <a href="#architecture">Architecture</a>
+        <a href="https://github.com/SV-stark/TheBloodBook" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a class="btn btn-sm btn-primary" href="./player.html">Open Player</a>
       </nav>
     </header>
@@ -32,24 +34,24 @@
     <main>
       <section class="hero">
         <div>
-          <div class="pill">⚡ Blood → WebAssembly · Zero Uploads</div>
-          <h1>Your audiobooks.<br><span>Never uploaded.</span></h1>
+          <div class="pill">⚡ Pure Blood → WebAssembly · Zero Uploads</div>
+          <h1>Listen &amp; read.<br><span>Never uploaded.</span></h1>
           <p>
-            A Flow-inspired, offline-first PWA audiobook player for <strong>.m4b</strong> and <strong>.mp3</strong> files.
-            Drop in local files or paste any resumable HTTP Range URL — chapters, cover art, and metadata are parsed client-side in Blood WebAssembly.
+            A Flow-inspired, offline-first PWA for <strong>.m4b</strong>, <strong>.mp3</strong>, <strong>.zip</strong>, and companion <strong>.epub</strong> books.
+            Open local files, zero-copy folders, or resumable HTTP Range URLs — metadata, chapters, lyrics, and EPUB containers are all parsed client-side in Blood WebAssembly.
           </p>
           <div class="cta-row">
-            <a class="btn btn-primary" href="./player.html">Launch Web Player</a>
+            <a class="btn btn-primary" href="./player.html?view=library">Open Library</a>
+            <a class="btn" href="./player.html">Launch Player</a>
             <button id="installBtn" class="btn hidden" type="button">Install PWA</button>
-            <a class="btn btn-ghost" href="#architecture">How it works →</a>
           </div>
         </div>
 
         <div class="hero-card" aria-hidden="true">
           <div class="mock-cover">
             <div class="mock-cover-meta">
-              <strong>Faststart M4B Parsing</strong>
-              Reads only the <code>moov</code> atom via byte ranges
+              <strong>M4B · MP3 · ZIP · EPUB</strong>
+              Parsed natively in <code>bloodbook.wasm</code>
             </div>
           </div>
           <div class="scrubber-labels">
@@ -67,56 +69,73 @@
       </section>
 
       <section id="features">
-        <h2 class="section-title">Built for long-form listening</h2>
-        <p class="section-sub">Zero backend, zero tracking, zero gigabyte uploads — everything runs inside your browser.</p>
+        <h2 class="section-title">Everything runs inside your browser</h2>
+        <p class="section-sub">Zero backend, zero tracking, zero gigabyte uploads — built for fast startup and offline reliability.</p>
         <div class="grid-3">
           <article class="feature-card">
-            <h3>100% Local &amp; Private</h3>
-            <p>Local <code>.m4b</code> and <code>.mp3</code> files stream via <code>ObjectURL</code> and never leave your device. Save books into the browser's Origin Private File System (OPFS) for offline playback.</p>
+            <h3>100% Local &amp; Zero-Copy</h3>
+            <p>Stream local <code>.m4b</code>, <code>.mp3</code>, or <code>.zip</code> files without uploading a byte. On Chromium desktop, link folders directly via <code>showDirectoryPicker</code> and open files from Explorer/Finder via OS <code>file_handlers</code>.</p>
           </article>
           <article class="feature-card">
-            <h3>Embedded Chapters &amp; Art</h3>
-            <p><code>bloodbook.wasm</code> parses MP4 <code>mvhd</code>, <code>ilst</code> metadata, <code>covr</code> artwork, Nero <code>chpl</code> chapters, and MP3 ID3v2.3/2.4 tags directly from byte slices.</p>
+            <h3>All Chapter &amp; Tag Formats</h3>
+            <p><code>bloodbook.wasm</code> parses Nero <code>chpl</code>, QuickTime <code>chap</code>/<code>text</code>/<code>sbtl</code> tracks, ID3v2.3/2.4 metadata, <code>CHAP</code> chapters, <code>SYLT</code>/<code>USLT</code> lyrics, Xing/VBRI/CBR MP3 durations, and pure-Blood <code>epub</code> containers.</p>
           </article>
           <article class="feature-card">
-            <h3>Resumable HTTP Range URLs</h3>
-            <p>Paste any CORS-enabled <code>206 Partial Content</code> URL to stream instantly, read only the <code>moov</code> atom for chapters, and pause/resume offline OPFS downloads with <code>If-Range</code> + <code>ETag</code>.</p>
+            <h3>Resumable URLs &amp; Remote ZIPs</h3>
+            <p>Paste any CORS-enabled <code>206 Partial Content</code> URL (<code>.m4b</code>, <code>.mp3</code>, <code>.m3u</code>, or <code>.zip</code>). Fetches QuickTime chapters in parallel, caches lazily into <strong>OPFS</strong>, and lets you <strong>replace expired URLs</strong> without losing progress.</p>
           </article>
           <article class="feature-card">
-            <h3>Bookmarks &amp; Notes</h3>
-            <p>Capture timestamped notes tied to chapters, resume exactly where you stopped, and export/import your library state as portable JSON.</p>
+            <h3>Multi-File MP3 &amp; Gapless Preload</h3>
+            <p>Drop multiple MP3s (or a <code>.zip</code>) to auto-group them in natural order inside per-book OPFS folders. Silently preloads the next track during the last 20 seconds for seamless chapter transitions.</p>
           </article>
           <article class="feature-card">
-            <h3>Audiobook Controls</h3>
-            <p>Dual book/chapter scrubbers, 0.75×–2.5× speed with pitch preservation, −15s / +30s skip, end-of-chapter sleep timer, keyboard shortcuts, and Media Session lock-screen controls.</p>
+            <h3>Library Grid &amp; Storage Manager</h3>
+            <p>Cover-art shelf (default launch for installed PWAs) with <strong>Continue Listening</strong>, streak/hours stats, Series &amp; Tag shelves, metadata/cover editor, live storage meter, one-tap cache clearing, and auto-evict when finished.</p>
           </article>
           <article class="feature-card">
-            <h3>Installable Offline PWA</h3>
-            <p>Zero external JS frameworks, tiny 37 KB Wasm binary, and a stale-while-revalidate Service Worker so it opens instantaneously on desktop and mobile.</p>
+            <h3>Audio FX, Themes &amp; Sync</h3>
+            <p>Custom speed (<code>0.50×–4.00×</code>), custom skip steps, <strong>Smart Auto-Rewind</strong>, <strong>Voice Boost</strong>, <strong>Skip Silence</strong>, sleep timer, 5 accent palettes, Media Session controls, and opt-in <strong>Dropbox / Google Drive</strong> JSON sync.</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="reading">
+        <h2 class="section-title">Live Transcript &amp; Free-Flow EPUB Reading</h2>
+        <p class="section-sub">Pair any audiobook with inbuilt MP3 lyrics, <code>.srt</code>/<code>.vtt</code>/<code>.lrc</code> transcripts, or a companion <code>.epub</code>.</p>
+        <div class="grid-3">
+          <article class="feature-card">
+            <h3>YouTube Music-Style Live View</h3>
+            <p>Tap the cover art for smooth auto-scrolling synced text. Jump to any timestamp with one tap, or use <strong>◎ Re-sync</strong> to recalibrate chapter timing live from the exact line you hear.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Smart EPUB Chapter Sync</h3>
+            <p>Supports exact EPUB3 <strong>SMIL</strong> media overlays, 3-tier per-chapter speech-aware timing (words, digits, punctuation, scene breaks), and a <strong>custom chapter mapper</strong> that auto-fills following chapters in sequence.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Free-Flow Reader Mode</h3>
+            <p>Read full-screen at your own pace with <strong>Dark / AMOLED / Sepia / Paper</strong> themes, <strong>Sans / Serif / Mono</strong> fonts, in-book search, Wake Lock, saved scroll, quote highlights, and a sticky bottom mini player ribbon.</p>
           </article>
         </div>
       </section>
 
       <section id="architecture">
-        <h2 class="section-title">How it works under the hood</h2>
-        <p class="section-sub">One unified byte-range adapter feeds both local files and remote URLs into the same Blood WebAssembly parser.</p>
+        <h2 class="section-title">One unified WebAssembly core</h2>
+        <p class="section-sub">Every local file, folder handle, OPFS cache, and HTTP Range URL flows through the exact same byte-range adapter into Blood Wasm.</p>
         <div class="arch-strip">
-          <div class="arch-node">Local File (<code>File.slice</code>)</div>
+          <div class="arch-node">Local / Folder / OPFS</div>
           <span class="arch-arrow">+</span>
-          <div class="arch-node">OPFS Offline Cache</div>
-          <span class="arch-arrow">+</span>
-          <div class="arch-node">HTTP 206 Range URL</div>
+          <div class="arch-node">HTTP 206 Range / ZIP</div>
           <span class="arch-arrow">→</span>
-          <div class="arch-node accent">bloodbook.wasm (Blood)</div>
+          <div class="arch-node accent">bloodbook.wasm (Blood + pkg/epub)</div>
           <span class="arch-arrow">→</span>
-          <div class="arch-node">&lt;audio&gt; + IndexedDB + MediaSession</div>
+          <div class="arch-node">&lt;audio&gt; + Web Audio FX + IndexedDB</div>
         </div>
       </section>
     </main>
 
     <footer class="footer">
-      <span>TheBloodBook · Pure Blood WebAssembly + Vanilla PWA</span>
-      <span><a href="./player.html">Open Player</a> · Works offline once visited</span>
+      <span>TheBloodBook · Pure Blood WebAssembly + Zero-Framework PWA · MIT License</span>
+      <span><a href="./player.html?view=library">Open Library</a> · <a href="https://github.com/SV-stark/TheBloodBook" target="_blank" rel="noopener noreferrer">Source on GitHub</a></span>
     </footer>
   </div>
 
