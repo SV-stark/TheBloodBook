@@ -1,10 +1,15 @@
-const CACHE_NAME = 'bloodbook-v30';
+const CACHE_NAME = 'bloodbook-v31';
 const APP_SHELL = [
   './',
   './index.html',
   './player.html',
   './styles.css',
   './app.js',
+  './js/utils.js',
+  './js/wasm.js',
+  './js/storage.js',
+  './js/zip.js',
+  './js/transcript.js',
   './bloodbook.wasm',
   './manifest.webmanifest',
   './icon.svg'

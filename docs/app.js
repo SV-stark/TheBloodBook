@@ -1,12 +1,35 @@
+import {
+  fmtTime, fmtBytes, cleanFileName, makeId, todayKey, naturalSortFiles,
+  getBookProgressPct, findChapterIndex, rebuildMultiChapters,
+  makeFileReader, makeUrlReader, parseAtomHeaderJsFallback, probeAudioDurationMs,
+} from './js/utils.js';
+import {
+  loadWasmModule, callWasmJson as _callWasmJson, callWasmText as _callWasmText,
+  parseMp3DurationWasm as _parseMp3DurationWasm,
+} from './js/wasm.js';
+import {
+  STORE_BOOKS, STORE_BOOKMARKS, STORE_STATS, STORE_HANDLES,
+  openDb as _openDb, idbAll as _idbAll, idbPut as _idbPut, idbDelete as _idbDelete,
+  saveFileToOpfs, readOpfsFile, removeOpfsFile,
+  saveTrackToOpfs, readOpfsPath, removeOpfsDir,
+} from './js/storage.js';
+import {
+  extractAllZipEntriesFromReader, extractZipEntriesFromReader, readZipEntryFromReader,
+  extractZipEntries, readZipEntryFile,
+} from './js/zip.js';
+import {
+  parseTranscriptFile, resolveZipPath, parseSmilTimeMs, normalizeChapterKey,
+  isFrontOrBackMatter, chapterMatchScore, distributeParagraphsOverRange,
+  buildCuesFromChapterMap,
+} from './js/transcript.js';
+
+const openDb = () => _openDb();
+const idbAll = (s) => _idbAll(state.db, s);
+const idbPut = (s, v) => _idbPut(state.db, s, v);
+const idbDelete = (s, k) => _idbDelete(state.db, s, k);
 // TheBloodBook — Thin JS/PWA shim around Blood WebAssembly (`bloodbook.wasm`)
 // Zero server uploads: local File.slice() + OPFS + optional CORS HTTP Range URLs.
 
-const DB_NAME = 'thebloodbook-db';
-const DB_VERSION = 2;
-const STORE_BOOKS = 'books';
-const STORE_BOOKMARKS = 'bookmarks';
-const STORE_STATS = 'stats';
-const STORE_HANDLES = 'handles';
 
 const $ = (id) => document.getElementById(id);
 
@@ -238,133 +261,26 @@ const state = {
 // ---------------- Helpers ----------------
 const textDecoder = new TextDecoder();
 
-function fmtTime(sec) {
-  if (!Number.isFinite(sec) || sec < 0) sec = 0;
-  const s = Math.floor(sec);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
-  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
-}
-
-function fmtBytes(n) {
-  if (!Number.isFinite(n) || n <= 0) return '0 B';
-  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 ** 3)).toFixed(2)} GB`;
-  if (n >= 1024 * 1024) return `${(n / (1024 ** 2)).toFixed(1)} MB`;
-  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${n} B`;
-}
-
 function setToast(msg, kind = '') {
   ui.statusToast.textContent = msg;
   ui.statusToast.className = `status-toast ${kind}`.trim();
 }
 
-function cleanFileName(name) {
-  return decodeURIComponent(name || 'Untitled Audiobook')
-    .replace(/\.(m4b|mp3|m4a|mp4)$/i, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function makeId() {
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
 // ---------------- Blood Wasm Loader ----------------
 async function loadWasm() {
   try {
-    const res = await fetch('./bloodbook.wasm');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const bytes = await res.arrayBuffer();
-    const { instance } = await WebAssembly.instantiate(bytes, {});
-    const e = instance.exports;
-    if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
-    state.wasm = e;
+    state.wasm = await loadWasmModule('./bloodbook.wasm');
   } catch (err) {
     console.error('Wasm load failed:', err);
     setToast(`Failed to load bloodbook.wasm: ${err.message}`, 'error');
   }
 }
 
-function callWasmJson(fnName, inputBytes, initialOutCap = 65536) {
-  const e = state.wasm;
-  if (!e || typeof e[fnName] !== 'function') {
-    throw new Error(`Wasm export ${fnName} not available`);
-  }
-  const inLen = inputBytes.byteLength;
-  const inPtr = e.blood_alloc(inLen, 16) >>> 0;
-  if (!inPtr) throw new Error('blood_alloc failed for input buffer');
-  try {
-    new Uint8Array(e.memory.buffer, inPtr, inLen).set(inputBytes);
-    let outCap = initialOutCap;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const outPtr = e.blood_alloc(outCap, 16) >>> 0;
-      if (!outPtr) throw new Error('blood_alloc failed for output buffer');
-      try {
-        const needed = e[fnName](inPtr, inLen, outPtr, outCap) >>> 0;
-        if (needed === 0) return null;
-        if (needed <= outCap) {
-          const outSlice = new Uint8Array(e.memory.buffer, outPtr, needed);
-          const jsonStr = textDecoder.decode(outSlice);
-          return JSON.parse(jsonStr);
-        }
-        outCap = needed + 64;
-      } finally {
-        e.blood_free(outPtr, outCap);
-      }
-    }
-    throw new Error('Wasm output buffer grew past retry limit');
-  } finally {
-    e.blood_free(inPtr, inLen);
-  }
-}
+function callWasmJson(fnName, inputBytes, initialOutCap = 65536) { return _callWasmJson(state.wasm, fnName, inputBytes, initialOutCap); }
 
-function callWasmText(fnName, inputBytes, initialOutCap = 1024) {
-  const e = state.wasm;
-  if (!e || typeof e[fnName] !== 'function') return '';
-  const inLen = inputBytes.byteLength;
-  const inPtr = e.blood_alloc(inLen, 16) >>> 0;
-  if (!inPtr) return '';
-  try {
-    new Uint8Array(e.memory.buffer, inPtr, inLen).set(inputBytes);
-    let outCap = initialOutCap;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const outPtr = e.blood_alloc(outCap, 16) >>> 0;
-      if (!outPtr) return '';
-      try {
-        const needed = e[fnName](inPtr, inLen, outPtr, outCap) >>> 0;
-        if (needed === 0) return '';
-        if (needed <= outCap) {
-          return textDecoder.decode(new Uint8Array(e.memory.buffer, outPtr, needed));
-        }
-        outCap = needed + 32;
-      } finally {
-        e.blood_free(outPtr, outCap);
-      }
-    }
-    return '';
-  } finally {
-    e.blood_free(inPtr, inLen);
-  }
-}
+function callWasmText(fnName, inputBytes, initialOutCap = 1024) { return _callWasmText(state.wasm, fnName, inputBytes, initialOutCap); }
 
-function parseMp3DurationWasm(headerBytes, totalFileSize) {
-  const e = state.wasm;
-  if (!e || typeof e.bb_parse_mp3_duration !== 'function' || !headerBytes || headerBytes.byteLength < 4) return 0;
-  const inLen = headerBytes.byteLength;
-  const inPtr = e.blood_alloc(inLen, 16) >>> 0;
-  if (!inPtr) return 0;
-  try {
-    new Uint8Array(e.memory.buffer, inPtr, inLen).set(headerBytes);
-    const lo = totalFileSize >>> 0;
-    const hi = Math.floor(totalFileSize / 4294967296) >>> 0;
-    return e.bb_parse_mp3_duration(inPtr, inLen, lo, hi) >>> 0;
-  } finally {
-    e.blood_free(inPtr, inLen);
-  }
-}
+function parseMp3DurationWasm(headerBytes, totalFileSize) { return _parseMp3DurationWasm(state.wasm, headerBytes, totalFileSize); }
 
 async function getMp3DurationFast(file) {
   try {
@@ -449,11 +365,6 @@ function updateAudioFx() {
 }
 
 // ---------------- Listening Stats ----------------
-function todayKey() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
 async function recordListeningSeconds(deltaSec) {
   if (deltaSec <= 0 || deltaSec > 10) return;
   const key = todayKey();
@@ -931,169 +842,7 @@ async function runDropboxSync() {
 }
 
 // ---------------- Synced Transcript / Lyrics (SRT, VTT, LRC) ----------------
-function parseTimestampMs(raw) {
-  const clean = raw.trim().replace(',', '.');
-  const parts = clean.split(':').map(Number);
-  if (parts.some((n) => !Number.isFinite(n))) return 0;
-  if (parts.length === 3) return Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000);
-  if (parts.length === 2) return Math.round((parts[0] * 60 + parts[1]) * 1000);
-  return Math.round(parts[0] * 1000);
-}
-
-function parseSrtOrVtt(text) {
-  const blocks = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split(/\n{2,}/);
-  const cues = [];
-  for (const block of blocks) {
-    const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
-    if (lines.length === 0 || lines[0].startsWith('WEBVTT') || lines[0].startsWith('NOTE')) continue;
-    const arrowIdx = lines.findIndex((l) => l.includes('-->'));
-    if (arrowIdx < 0) continue;
-    const [startStr, endPart] = lines[arrowIdx].split('-->');
-    const endStr = (endPart || '').trim().split(/\s+/)[0] || startStr;
-    const cueText = lines.slice(arrowIdx + 1).join(' ').replace(/<[^>]+>/g, '').trim();
-    if (!cueText) continue;
-    cues.push({
-      startMs: parseTimestampMs(startStr),
-      endMs: parseTimestampMs(endStr),
-      text: cueText,
-    });
-  }
-  return cues.sort((a, b) => a.startMs - b.startMs);
-}
-
-function parseLrc(text) {
-  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
-  const cues = [];
-  for (const line of lines) {
-    const matches = [...line.matchAll(/\[(\d{1,2}:\d{2}(?:[.:]\d{1,3})?)\]/g)];
-    if (matches.length === 0) continue;
-    const lyric = line.replace(/\[[^\]]+\]/g, '').trim();
-    if (!lyric) continue;
-    for (const m of matches) {
-      cues.push({ startMs: parseTimestampMs(m[1]), endMs: 0, text: lyric });
-    }
-  }
-  cues.sort((a, b) => a.startMs - b.startMs);
-  for (let i = 0; i < cues.length - 1; i++) {
-    cues[i].endMs = cues[i + 1].startMs;
-  }
-  return cues;
-}
-
-function parseTranscriptFile(fileName, text) {
-  if (/\.lrc$/i.test(fileName)) return parseLrc(text);
-  return parseSrtOrVtt(text);
-}
-
 // ---------------- Companion EPUB Reader (SMIL Media Overlays + proportional fallback) ----------------
-function resolveZipPath(baseDir, relPath) {
-  const cleanRel = decodeURIComponent((relPath || '').split('#')[0]);
-  const combined = baseDir ? `${baseDir}/${cleanRel}` : cleanRel;
-  const parts = combined.split('/');
-  const out = [];
-  for (const part of parts) {
-    if (!part || part === '.') continue;
-    if (part === '..') out.pop();
-    else out.push(part);
-  }
-  return out.join('/');
-}
-
-function parseSmilTimeMs(val) {
-  if (!val) return 0;
-  const s = val.trim().toLowerCase();
-  if (s.endsWith('ms')) return Math.round(parseFloat(s));
-  if (s.endsWith('s')) return Math.round(parseFloat(s) * 1000);
-  if (s.includes(':')) return parseTimestampMs(s);
-  const n = parseFloat(s);
-  return Number.isFinite(n) ? Math.round(n * 1000) : 0;
-}
-
-const NUM_WORDS = {
-  one: '1', two: '2', three: '3', four: '4', five: '5', six: '6', seven: '7', eight: '8', nine: '9', ten: '10',
-  eleven: '11', twelve: '12', thirteen: '13', fourteen: '14', fifteen: '15', sixteen: '16', seventeen: '17', eighteen: '18', nineteen: '19', twenty: '20',
-};
-
-function normalizeChapterKey(raw, bookTitle = '') {
-  let s = (raw || '').toLowerCase();
-  if (bookTitle) {
-    const bt = bookTitle.toLowerCase().trim();
-    if (bt.length >= 4) s = s.replace(bt, ' ');
-  }
-  s = s.replace(/^\s*\d+\s*[-–—:.]\s*/, ''); // leading "2 - "
-  s = s.replace(/[^a-z0-9\s]+/g, ' ').replace(/\s+/g, ' ').trim();
-  s = s.split(' ').map((w) => NUM_WORDS[w] || w).join(' ');
-  return s;
-}
-
-function isFrontOrBackMatter(label) {
-  return /^(cover|title\s*page|title|copyright|dedication|table\s*of\s*contents|contents|toc|nav|opening\s*credits|end\s*credits|credits|about\s*the\s*author|also\s*by|acknowledg|praise|publisher)/i.test((label || '').trim());
-}
-
-function chapterMatchScore(audioNorm, epubNorm) {
-  if (!audioNorm || !epubNorm) return 0;
-  if (audioNorm === epubNorm) return 100;
-  if (audioNorm.includes(epubNorm) || epubNorm.includes(audioNorm)) return 75;
-  // Compare "chapter N" / "part N" tokens directly
-  const ac = audioNorm.match(/\b(chapter|part|prologue|epilogue|preface|introduction|coda|interlude)\s*(\d*)\b/);
-  const ec = epubNorm.match(/\b(chapter|part|prologue|epilogue|preface|introduction|coda|interlude)\s*(\d*)\b/);
-  if (ac && ec && ac[1] === ec[1] && ac[2] === ec[2]) return 90;
-  const aTokens = new Set(audioNorm.split(' ').filter((t) => t.length > 2));
-  const eTokens = new Set(epubNorm.split(' ').filter((t) => t.length > 2));
-  if (aTokens.size === 0 || eTokens.size === 0) return 0;
-  let hits = 0;
-  for (const t of aTokens) if (eTokens.has(t)) hits++;
-  return Math.round((hits / Math.max(aTokens.size, eTokens.size)) * 60);
-}
-
-function isSceneBreakText(text) {
-  return /^[\s*•·.\-—_#◆◇~]+$/.test((text || '').trim()) && (text || '').trim().length > 0;
-}
-
-function estimateSpeechWeight(text, isHeading = false) {
-  const s = (text || '').trim();
-  if (!s) return 0.5;
-  if (isSceneBreakText(s)) return 4.2; // ~2s dramatic scene-break pause
-
-  const words = s.split(/\s+/).filter(Boolean).length;
-  const alphaChars = (s.match(/[a-zA-Z]/g) || []).length;
-  const digits = (s.match(/\d/g) || []).length;
-  const sentenceEnds = (s.match(/[.!?]+/g) || []).length;
-  const clauseBreaks = (s.match(/[;:—…–]+/g) || []).length;
-  const commas = (s.match(/,/g) || []).length;
-
-  // Model spoken duration: words dominate, long words add modest syllable weight, punctuation adds real pauses
-  let w = (words * 1.0) + (alphaChars * 0.065) + (digits * 0.65);
-  w += (sentenceEnds * 1.15) + (clauseBreaks * 0.55) + (commas * 0.25);
-  w += 1.1; // natural paragraph-end breath beat
-
-  if (isHeading) {
-    w = (w * 1.25) + 2.4; // narrators read chapter titles slower + pause before body
-  }
-  return Math.max(1.2, w);
-}
-
-function distributeParagraphsOverRange(paragraphs, startMs, endMs, chapterIdx = -1) {
-  const out = [];
-  const chDur = Math.max(1000, endMs - startMs);
-  const weights = paragraphs.map((p) => {
-    const text = typeof p === 'string' ? p : p.text;
-    const isHeading = typeof p === 'string' ? false : Boolean(p.isHeading);
-    return estimateSpeechWeight(text, isHeading);
-  });
-  const totalWeight = weights.reduce((acc, w) => acc + w, 0) || 1;
-  let cursor = startMs;
-  for (let i = 0; i < paragraphs.length; i++) {
-    const p = paragraphs[i];
-    const text = typeof p === 'string' ? p : p.text;
-    const dur = (weights[i] / totalWeight) * chDur;
-    const s = Math.round(cursor);
-    const e = Math.round(i + 1 === paragraphs.length ? endMs : Math.min(endMs, cursor + dur));
-    out.push({ startMs: s, endMs: Math.max(s + 200, e), text, chapterIdx });
-    cursor += dur;
-  }
-  return out;
-}
 
 async function recalibrateFromCue(cueIdx) {
   const book = getActiveBook();
@@ -1427,18 +1176,6 @@ async function parseEpubToCues(epubFile, book) {
   };
 }
 
-function buildCuesFromChapterMap(audioChapters, epubChapters, mapping) {
-  const chapterCues = [];
-  for (let i = 0; i < audioChapters.length; i++) {
-    const ac = audioChapters[i];
-    const eIdx = mapping[i];
-    if (eIdx === null || eIdx === undefined || !epubChapters[eIdx]) continue;
-    const distributed = distributeParagraphsOverRange(epubChapters[eIdx].paragraphs, ac.start_ms, ac.end_ms, i);
-    chapterCues.push(...distributed);
-  }
-  return chapterCues.sort((a, b) => a.startMs - b.startMs);
-}
-
 function openChapterMapModal() {
   const book = getActiveBook();
   if (!book || !Array.isArray(book.epubChapters) || book.epubChapters.length === 0) return;
@@ -1745,45 +1482,6 @@ async function clearAllAudioCache() {
 }
 
 // ---------------- Byte-Range Adapters ----------------
-function makeFileReader(file) {
-  return {
-    size: file.size,
-    async read(start, endInclusive) {
-      const safeEnd = Math.min(endInclusive + 1, file.size);
-      const buf = await file.slice(start, safeEnd).arrayBuffer();
-      return new Uint8Array(buf);
-    },
-  };
-}
-
-function makeUrlReader(url, totalSize) {
-  return {
-    size: totalSize,
-    async read(start, endInclusive) {
-      const safeEnd = Math.min(endInclusive, totalSize - 1);
-      const res = await fetch(url, {
-        headers: { Range: `bytes=${start}-${safeEnd}` },
-      });
-      if (!res.ok && res.status !== 206) {
-        throw new Error(`Range request failed: HTTP ${res.status}`);
-      }
-      const buf = await res.arrayBuffer();
-      return new Uint8Array(buf);
-    },
-  };
-}
-
-function parseAtomHeaderJsFallback(hdr) {
-  if (hdr.byteLength < 8) return null;
-  const dv = new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength);
-  let size = dv.getUint32(0, false);
-  const type = String.fromCharCode(hdr[4], hdr[5], hdr[6], hdr[7]);
-  if (size === 1 && hdr.byteLength >= 16) {
-    size = Number(dv.getBigUint64(8, false));
-  }
-  return { type, size };
-}
-
 async function parseBookFromReader(reader, fileNameHint) {
   const isMp3 = /\.mp3$/i.test(fileNameHint || '');
   const headLen = Math.min(32, reader.size);
@@ -1871,184 +1569,7 @@ async function parseBookFromReader(reader, fileNameHint) {
 }
 
 // ---------------- IndexedDB ----------------
-function openDb() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_BOOKS)) {
-        db.createObjectStore(STORE_BOOKS, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(STORE_BOOKMARKS)) {
-        db.createObjectStore(STORE_BOOKMARKS, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(STORE_STATS)) {
-        db.createObjectStore(STORE_STATS, { keyPath: 'date' });
-      }
-      if (!db.objectStoreNames.contains(STORE_HANDLES)) {
-        db.createObjectStore(STORE_HANDLES, { keyPath: 'id' });
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-function idbAll(storeName) {
-  return new Promise((resolve, reject) => {
-    const tx = state.db.transaction(storeName, 'readonly');
-    const req = tx.objectStore(storeName).getAll();
-    req.onsuccess = () => resolve(req.result || []);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-function idbPut(storeName, value) {
-  return new Promise((resolve, reject) => {
-    const tx = state.db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).put(value);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-function idbDelete(storeName, key) {
-  return new Promise((resolve, reject) => {
-    const tx = state.db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).delete(key);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
 // ---------------- OPFS Storage ----------------
-async function opfsSupported() {
-  return Boolean(navigator.storage && navigator.storage.getDirectory);
-}
-
-async function getOpfsFileHandle(name, create = false) {
-  const root = await navigator.storage.getDirectory();
-  return root.getFileHandle(name, { create });
-}
-
-async function saveFileToOpfs(bookId, file) {
-  if (!(await opfsSupported())) return null;
-  const opfsName = `${bookId}.${file.name.toLowerCase().endsWith('.mp3') ? 'mp3' : 'm4b'}`;
-  const fh = await getOpfsFileHandle(opfsName, true);
-  const writable = await fh.createWritable();
-  await writable.write(file);
-  await writable.close();
-  return opfsName;
-}
-
-async function readOpfsFile(opfsName) {
-  if (!(await opfsSupported()) || !opfsName) return null;
-  try {
-    const fh = await getOpfsFileHandle(opfsName, false);
-    return await fh.getFile();
-  } catch {
-    return null;
-  }
-}
-
-async function removeOpfsFile(opfsName) {
-  if (!(await opfsSupported()) || !opfsName) return;
-  try {
-    const root = await navigator.storage.getDirectory();
-    if (opfsName.includes('/')) {
-      const [dirName, fileName] = opfsName.split('/');
-      const dir = await root.getDirectoryHandle(dirName, { create: false });
-      await dir.removeEntry(fileName);
-    } else {
-      await root.removeEntry(opfsName);
-    }
-  } catch {}
-}
-
-async function saveTrackToOpfs(bookId, idx, file) {
-  if (!(await opfsSupported())) return null;
-  const root = await navigator.storage.getDirectory();
-  const dir = await root.getDirectoryHandle(bookId, { create: true });
-  const fileName = `${String(idx).padStart(3, '0')}.mp3`;
-  const fh = await dir.getFileHandle(fileName, { create: true });
-  const writable = await fh.createWritable();
-  await writable.write(file);
-  await writable.close();
-  return `${bookId}/${fileName}`;
-}
-
-async function readOpfsPath(opfsPath) {
-  if (!(await opfsSupported()) || !opfsPath) return null;
-  try {
-    const root = await navigator.storage.getDirectory();
-    if (opfsPath.includes('/')) {
-      const [dirName, fileName] = opfsPath.split('/');
-      const dir = await root.getDirectoryHandle(dirName, { create: false });
-      const fh = await dir.getFileHandle(fileName, { create: false });
-      return await fh.getFile();
-    }
-    const fh = await root.getFileHandle(opfsPath, { create: false });
-    return await fh.getFile();
-  } catch {
-    return null;
-  }
-}
-
-async function removeOpfsDir(dirName) {
-  if (!(await opfsSupported()) || !dirName) return;
-  try {
-    const root = await navigator.storage.getDirectory();
-    await root.removeEntry(dirName, { recursive: true });
-  } catch {}
-}
-
-function probeAudioDurationMs(fileOrUrl) {
-  return new Promise((resolve) => {
-    const a = new Audio();
-    a.preload = 'metadata';
-    const isFile = fileOrUrl instanceof Blob;
-    const url = isFile ? URL.createObjectURL(fileOrUrl) : fileOrUrl;
-    let settled = false;
-    const done = (ms) => {
-      if (settled) return;
-      settled = true;
-      a.src = '';
-      if (isFile) URL.revokeObjectURL(url);
-      resolve(ms);
-    };
-    const timer = setTimeout(() => done(0), 6000);
-    a.addEventListener('loadedmetadata', () => {
-      clearTimeout(timer);
-      done(Number.isFinite(a.duration) ? Math.round(a.duration * 1000) : 0);
-    }, { once: true });
-    a.addEventListener('error', () => {
-      clearTimeout(timer);
-      done(0);
-    }, { once: true });
-    a.src = url;
-  });
-}
-
-function naturalSortFiles(files) {
-  return Array.from(files).sort((a, b) =>
-    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
-  );
-}
-
-function rebuildMultiChapters(book) {
-  let cursorMs = 0;
-  const chapters = [];
-  for (const t of book.tracks || []) {
-    t.startMs = cursorMs;
-    const dur = Math.max(0, t.durationMs || 0);
-    t.endMs = cursorMs + dur;
-    chapters.push({ title: t.title || cleanFileName(t.fileName), start_ms: t.startMs, end_ms: t.endMs, trackIdx: t.index });
-    cursorMs += dur;
-  }
-  book.durationMs = cursorMs;
-  book.chapters = chapters;
-}
-
 // ---------------- Resumable URL Download to OPFS ----------------
 async function startResumableDownload(book) {
   if (!(await opfsSupported())) {
@@ -2500,11 +2021,6 @@ function renderLibrary() {
     ui.libraryList.append(item);
   }
   renderLibraryGrid();
-}
-
-function getBookProgressPct(b) {
-  const totalSec = (b.durationMs || 0) / 1000;
-  return totalSec > 0 ? Math.min(100, Math.round(((b.positionSec || 0) / totalSec) * 100)) : 0;
 }
 
 function renderLibraryGrid() {
@@ -3092,16 +2608,6 @@ async function selectBook(bookId, transientFile = null) {
   updateMediaSession(book);
 }
 
-function findChapterIndex(chapters, ms) {
-  if (!chapters || chapters.length === 0) return -1;
-  let idx = 0;
-  for (let i = 0; i < chapters.length; i++) {
-    if (ms >= chapters[i].start_ms) idx = i;
-    else break;
-  }
-  return idx;
-}
-
 function syncMiniRibbon(book, cur, dur) {
   if (!ui.readerOverlay || ui.readerOverlay.classList.contains('hidden')) return;
   const pct = dur > 0 ? Math.min(100, (cur / dur) * 100) : 0;
@@ -3445,92 +2951,6 @@ function syncProgressUI() {
 
 // ---------------- Event Wiring ----------------
 // ---------------- ZIP Archive Extractor (local File & remote HTTP Range URL) ----------------
-async function extractAllZipEntriesFromReader(reader, filterFn = null) {
-  const tailLen = Math.min(reader.size, 65557);
-  const tailStart = reader.size - tailLen;
-  const tail = await reader.read(tailStart, reader.size - 1);
-  const tailDv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
-
-  // Locate End of Central Directory (0x06054b50)
-  let eocdOff = -1;
-  for (let i = tail.byteLength - 22; i >= 0; i--) {
-    if (tailDv.getUint32(i, true) === 0x06054b50) {
-      eocdOff = i;
-      break;
-    }
-  }
-  if (eocdOff < 0) throw new Error('Invalid ZIP file (missing End of Central Directory)');
-
-  const cdSize = tailDv.getUint32(eocdOff + 12, true);
-  const cdOffset = tailDv.getUint32(eocdOff + 16, true);
-  if (cdOffset === 0xffffffff || cdSize === 0xffffffff) {
-    throw new Error('ZIP64 archives are not supported yet');
-  }
-
-  const cd = await reader.read(cdOffset, cdOffset + cdSize - 1);
-  const cdDv = new DataView(cd.buffer, cd.byteOffset, cd.byteLength);
-  const entries = [];
-  let p = 0;
-
-  while (p + 46 <= cd.byteLength) {
-    if (cdDv.getUint32(p, true) !== 0x02014b50) break;
-    const method = cdDv.getUint16(p + 10, true);
-    const compSize = cdDv.getUint32(p + 20, true);
-    const uncompSize = cdDv.getUint32(p + 24, true);
-    const nameLen = cdDv.getUint16(p + 28, true);
-    const extraLen = cdDv.getUint16(p + 30, true);
-    const commentLen = cdDv.getUint16(p + 32, true);
-    const localHeaderOff = cdDv.getUint32(p + 42, true);
-    const name = textDecoder.decode(cd.subarray(p + 46, p + 46 + nameLen));
-    p += 46 + nameLen + extraLen + commentLen;
-
-    if (name.endsWith('/') || name.includes('__MACOSX/')) continue;
-    if (filterFn && !filterFn(name)) continue;
-
-    entries.push({ name, method, compSize, uncompSize, localHeaderOff });
-  }
-  return entries;
-}
-
-async function extractZipEntriesFromReader(reader) {
-  return extractAllZipEntriesFromReader(reader, (name) => /\.(mp3|m4b|m4a)$/i.test(name));
-}
-
-async function readZipEntryFromReader(reader, entry) {
-  const lh = await reader.read(entry.localHeaderOff, entry.localHeaderOff + 29);
-  const lhDv = new DataView(lh.buffer, lh.byteOffset, lh.byteLength);
-  if (lhDv.getUint32(0, true) !== 0x04034b50) {
-    throw new Error(`Corrupt ZIP entry header: ${entry.name}`);
-  }
-  const nameLen = lhDv.getUint16(26, true);
-  const extraLen = lhDv.getUint16(28, true);
-  const dataStart = entry.localHeaderOff + 30 + nameLen + extraLen;
-  const rawBytes = await reader.read(dataStart, dataStart + entry.compSize - 1);
-  const baseName = entry.name.split('/').pop() || entry.name;
-  const mime = /\.mp3$/i.test(baseName) ? 'audio/mpeg' : 'audio/mp4';
-
-  if (entry.method === 0) {
-    return new File([rawBytes], baseName, { type: mime });
-  }
-  if (entry.method === 8) {
-    if (typeof DecompressionStream === 'undefined') {
-      throw new Error('This browser does not support DecompressionStream for DEFLATE ZIP entries');
-    }
-    const stream = new Blob([rawBytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-    const blob = await new Response(stream).blob();
-    return new File([blob], baseName, { type: mime });
-  }
-  throw new Error(`Unsupported ZIP compression method (${entry.method}) for ${baseName}`);
-}
-
-async function extractZipEntries(zipFile) {
-  return extractZipEntriesFromReader(makeFileReader(zipFile));
-}
-
-async function readZipEntryFile(zipFile, entry) {
-  return readZipEntryFromReader(makeFileReader(zipFile), entry);
-}
-
 async function addRemoteZipUrl(url) {
   setToast('Probing remote ZIP for Range & CORS support…');
   const probeRes = await fetch(url, { headers: { Range: 'bytes=0-31' } });
