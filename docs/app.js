@@ -56,9 +56,13 @@ const ui = {
   editSeries: $('editSeries'),
   editYear: $('editYear'),
   editTags: $('editTags'),
+  editCoverPreview: $('editCoverPreview'),
   editCoverInput: $('editCoverInput'),
   editUrlWrap: $('editUrlWrap'),
   editUrlInput: $('editUrlInput'),
+  reparseChaptersBtn: $('reparseChaptersBtn'),
+  exportMdBtn: $('exportMdBtn'),
+  updateBanner: $('updateBanner'),
   mapModal: $('mapModal'),
   closeMapBtn: $('closeMapBtn'),
   cancelMapBtn: $('cancelMapBtn'),
@@ -2692,6 +2696,9 @@ function renderLibraryGrid() {
 async function deleteBook(bookId) {
   const book = state.books.find((b) => b.id === bookId);
   if (!book) return;
+  if (!window.confirm(`Remove "${book.title}" from your library?\n\nThis deletes its bookmarks and any cached offline audio.`)) {
+    return;
+  }
   if (book.opfsDir) await removeOpfsDir(book.opfsDir);
   if (book.opfsName) await removeOpfsFile(book.opfsName);
   state.transientMultiFiles.delete(bookId);
@@ -3126,12 +3133,27 @@ function openEditBookModal(bookId) {
   ui.editYear.value = b.year || '';
   ui.editTags.value = (Array.isArray(b.tags) ? b.tags : []).join(', ');
   ui.editCoverInput.value = '';
+  ui.editCoverPreview.innerHTML = '';
+  if (b.coverBlob) {
+    const purl = URL.createObjectURL(b.coverBlob);
+    const img = document.createElement('img');
+    img.src = purl;
+    img.alt = b.title;
+    img.className = 'book-thumb';
+    img.style.cssText = 'width:58px;height:58px;';
+    img.onload = () => URL.revokeObjectURL(purl);
+    ui.editCoverPreview.append(img);
+  } else {
+    ui.editCoverPreview.textContent = b.format?.startsWith('mp3') ? '🎵' : '🎧';
+  }
   if (b.source === 'url' || b.url || b.zipUrl) {
     ui.editUrlWrap.classList.remove('hidden');
     ui.editUrlInput.value = b.zipUrl || b.url || '';
+    ui.reparseChaptersBtn.classList.toggle('hidden', Boolean(b.isRemoteZip));
   } else {
     ui.editUrlWrap.classList.add('hidden');
     ui.editUrlInput.value = '';
+    ui.reparseChaptersBtn.classList.add('hidden');
   }
   ui.editBookModal.classList.remove('hidden');
 }
@@ -4119,6 +4141,101 @@ ui.autoSyncToggle.addEventListener('change', () => {
   localStorage.setItem('bb_auto_sync', state.autoSyncOnPause ? '1' : '0');
 });
 
+// Live cover preview inside Edit Book modal
+ui.editCoverInput.addEventListener('change', () => {
+  const f = ui.editCoverInput.files?.[0];
+  if (!f) return;
+  const purl = URL.createObjectURL(f);
+  ui.editCoverPreview.innerHTML = '';
+  const img = document.createElement('img');
+  img.src = purl;
+  img.alt = 'Preview';
+  img.className = 'book-thumb';
+  img.style.cssText = 'width:58px;height:58px;';
+  img.onload = () => URL.revokeObjectURL(purl);
+  ui.editCoverPreview.append(img);
+});
+
+// Re-parse chapters & metadata from URL without losing progress or notes
+ui.reparseChaptersBtn.addEventListener('click', async () => {
+  const book = state.books.find((b) => b.id === state.editingBookId);
+  const targetUrl = ui.editUrlInput.value.trim() || book?.url;
+  if (!book || !targetUrl) return;
+  ui.reparseChaptersBtn.disabled = true;
+  ui.reparseChaptersBtn.textContent = 'Re-parsing…';
+  try {
+    const probe = await fetch(targetUrl, { headers: { Range: 'bytes=0-31' } });
+    if (probe.status !== 206) throw new Error(`HTTP ${probe.status} (needs 206 Range)`);
+    const cr = probe.headers.get('content-range') || '';
+    const m = cr.match(/\/(\d+)$/);
+    const total = m ? Number(m[1]) : book.totalBytes || 0;
+    if (!total) throw new Error('Missing total size in Content-Range');
+    const res = await parseBookFromReader(makeUrlReader(targetUrl, total), book.fileName || targetUrl);
+    if (res.parsed) {
+      book.chapters = res.parsed.chapters || book.chapters;
+      if (res.parsed.duration_ms) book.durationMs = res.parsed.duration_ms;
+      if (res.coverBlob && !ui.editCoverInput.files?.[0]) book.coverBlob = res.coverBlob;
+      book.totalBytes = total;
+      book.etag = probe.headers.get('etag') || book.etag;
+      await idbPut(STORE_BOOKS, book);
+      if (state.activeBookId === book.id) renderChapters();
+      setToast(`Re-parsed ${book.chapters.length} chapters cleanly.`, 'ok');
+    }
+  } catch (err) {
+    setToast(`Re-parse failed: ${err.message}`, 'error');
+  } finally {
+    ui.reparseChaptersBtn.disabled = false;
+    ui.reparseChaptersBtn.textContent = '↻ Re-parse Chapters';
+  }
+});
+
+// Export active book's notes & quote highlights as Markdown (.md)
+ui.exportMdBtn?.addEventListener('click', () => {
+  const book = getActiveBook();
+  if (!book) {
+    setToast('Open a book first.', 'error');
+    return;
+  }
+  const list = state.bookmarks
+    .filter((bm) => bm.bookId === book.id)
+    .sort((a, b) => a.timeSec - b.timeSec);
+  if (list.length === 0) {
+    setToast('No bookmarks or highlights to export for this book.', 'error');
+    return;
+  }
+  const lines = [
+    `# ${book.title}`,
+    book.author ? `**Author:** ${book.author}` : '',
+    book.series ? `**Series:** ${book.series}` : '',
+    Array.isArray(book.tags) && book.tags.length ? `**Tags:** ${book.tags.map((t) => `#${t.replace(/\s+/g, '-')}`).join(' ')}` : '',
+    `**Exported:** ${new Date().toISOString().slice(0, 10)}`,
+    '',
+    '---',
+    '',
+  ].filter(Boolean);
+
+  let lastCh = null;
+  for (const bm of list) {
+    const chTitle = bm.chapterTitle || 'Notes';
+    if (chTitle !== lastCh) {
+      lines.push(`## ${chTitle}`, '');
+      lastCh = chTitle;
+    }
+    const note = (bm.note || '').trim() || '*(bookmark)*';
+    lines.push(`- **${fmtTime(bm.timeSec)}** — ${note}`);
+  }
+  lines.push('');
+
+  const safeName = (book.title || 'notes').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'notes';
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${safeName}-notes.md`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  setToast(`Exported ${list.length} note(s) to ${safeName}-notes.md`, 'ok');
+});
+
 // Edit book metadata & custom cover modal
 const closeEditBook = () => ui.editBookModal.classList.add('hidden');
 ui.closeEditBookBtn.addEventListener('click', closeEditBook);
@@ -4464,9 +4581,36 @@ if ('mediaSession' in navigator) {
   navigator.mediaSession.setActionHandler('nexttrack', () => ui.nextChBtn.click());
 }
 
-// PWA install & Service Worker
+// PWA install & Service Worker with one-click Update Available banner
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('./sw.js').catch(() => {});
+  let reloadingForSw = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (reloadingForSw) return;
+    reloadingForSw = true;
+    window.location.reload();
+  });
+
+  function showSwUpdateBanner(worker) {
+    if (!ui.updateBanner || !worker) return;
+    ui.updateBanner.classList.remove('hidden');
+    ui.updateBanner.onclick = () => {
+      ui.updateBanner.classList.add('hidden');
+      worker.postMessage({ type: 'SKIP_WAITING' });
+    };
+  }
+
+  navigator.serviceWorker.register('./sw.js').then((reg) => {
+    if (reg.waiting) showSwUpdateBanner(reg.waiting);
+    reg.addEventListener('updatefound', () => {
+      const installing = reg.installing;
+      if (!installing) return;
+      installing.addEventListener('statechange', () => {
+        if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+          showSwUpdateBanner(installing);
+        }
+      });
+    });
+  }).catch(() => {});
 }
 window.addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault();

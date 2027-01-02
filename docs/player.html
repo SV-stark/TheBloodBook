@@ -239,9 +239,12 @@
       </div>
 
       <div id="bookmarksPanel" class="pane-body hidden">
-        <form id="bookmarkForm" style="display:grid;gap:8px;margin-bottom:12px;">
+        <form id="bookmarkForm" style="display:grid;gap:8px;margin-bottom:10px;">
           <textarea id="bookmarkNote" class="textarea" placeholder="Add a note at the current timestamp…"></textarea>
-          <button class="btn btn-sm btn-primary" type="submit">+ Save Bookmark Here</button>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-sm btn-primary" type="submit" style="flex:1;">+ Save Bookmark</button>
+            <button id="exportMdBtn" class="btn btn-sm" type="button" title="Export book notes &amp; highlights as Markdown">Export .md</button>
+          </div>
         </form>
         <div id="bookmarkList" class="bookmark-list">
           <div class="empty-state">No bookmarks for this book yet.</div>
@@ -463,20 +466,32 @@
         <span>Tags / Shelves (comma-separated)</span>
         <input id="editTags" class="input" type="text" placeholder="Fiction, Sci-Fi, Re-listen">
       </label>
-      <label style="display:grid;gap:4px;font-size:0.82rem;">
+      <label style="display:grid;gap:6px;font-size:0.82rem;">
         <span>Custom Cover Image</span>
-        <input id="editCoverInput" class="input" type="file" accept="image/*">
+        <div style="display:flex;gap:10px;align-items:center;">
+          <div id="editCoverPreview" class="book-thumb" style="width:58px;height:58px;flex-shrink:0;">🎧</div>
+          <input id="editCoverInput" class="input" type="file" accept="image/*" style="flex:1;">
+        </div>
       </label>
       <label id="editUrlWrap" class="hidden" style="display:grid;gap:4px;font-size:0.82rem;">
         <span>Replace Stream URL <small style="color:var(--text-muted);font-weight:400;">(keeps progress, chapters, notes &amp; partial cache if ETag/size matches)</small></span>
         <input id="editUrlInput" class="input" type="url" placeholder="https://.../fresh-link.m4b">
       </label>
-      <div style="display:flex;justify-content:flex-end;gap:8px;">
-        <button id="cancelEditBookBtn" class="btn btn-sm" type="button">Cancel</button>
-        <button class="btn btn-sm btn-primary" type="submit">Save Changes</button>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button id="reparseChaptersBtn" class="btn btn-sm btn-ghost hidden" type="button" title="Re-fetch metadata &amp; chapters from URL">↻ Re-parse Chapters</button>
+        <div style="display:flex;gap:8px;margin-left:auto;">
+          <button id="cancelEditBookBtn" class="btn btn-sm" type="button">Cancel</button>
+          <button class="btn btn-sm btn-primary" type="submit">Save Changes</button>
+        </div>
       </div>
     </form>
   </div>
+
+  <!-- One-Click PWA Update Banner -->
+  <button id="updateBanner" class="update-banner hidden" type="button">
+    <span>New version ready</span>
+    <span class="badge accent">Tap to reload</span>
+  </button>
 
   <!-- Mobile Bottom Navigation (Android Phone PWA) -->
   <nav id="bottomNav" class="bottom-nav" aria-label="Primary">
