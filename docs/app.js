@@ -115,6 +115,11 @@ const ui = {
   openGridBtn: $('openGridBtn'),
   closeGridBtn: $('closeGridBtn'),
   gridAddFileBtn: $('gridAddFileBtn'),
+  gridAddUrlBtn: $('gridAddUrlBtn'),
+  gridUrlForm: $('gridUrlForm'),
+  gridUrlInput: $('gridUrlInput'),
+  gridSaveOfflineToggle: $('gridSaveOfflineToggle'),
+  gridUrlCancelBtn: $('gridUrlCancelBtn'),
   libraryOverlay: $('libraryOverlay'),
   libraryCount: $('libraryCount'),
   libraryGrid: $('libraryGrid'),
@@ -4222,6 +4227,25 @@ ui.closeGridBtn.addEventListener('click', () => {
   setBottomNavActive('player');
 });
 ui.gridAddFileBtn.addEventListener('click', () => ui.fileInput.click());
+ui.gridAddUrlBtn?.addEventListener('click', () => {
+  ui.gridUrlForm.classList.toggle('hidden');
+  if (!ui.gridUrlForm.classList.contains('hidden')) ui.gridUrlInput.focus();
+});
+ui.gridUrlCancelBtn?.addEventListener('click', () => {
+  ui.gridUrlForm.classList.add('hidden');
+  ui.gridUrlInput.value = '';
+});
+ui.gridUrlForm?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const url = ui.gridUrlInput.value.trim();
+  if (!url) return;
+  const saveOffline = ui.gridSaveOfflineToggle.checked;
+  ui.gridUrlInput.value = '';
+  ui.gridUrlForm.classList.add('hidden');
+  ui.libraryOverlay.classList.add('hidden');
+  setBottomNavActive('player');
+  await addUrlBook(url, saveOffline);
+});
 ui.gridSearch.addEventListener('input', renderLibraryGrid);
 ui.gridSort.addEventListener('change', renderLibraryGrid);
 ui.gridFilters.querySelectorAll('.pill-btn').forEach((btn) => {

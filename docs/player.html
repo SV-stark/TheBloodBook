@@ -257,11 +257,23 @@
         <h2 style="margin:0;font-size:1.35rem;letter-spacing:-0.02em;">Library</h2>
         <span id="libraryCount" class="badge">0 books</span>
       </div>
-      <div style="display:flex;gap:8px;align-items:center;">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         <button id="gridAddFileBtn" class="btn btn-sm btn-primary" type="button">+ Add File</button>
+        <button id="gridAddUrlBtn" class="btn btn-sm" type="button">+ Add URL</button>
         <button id="closeGridBtn" class="btn btn-sm" type="button">Back to Player</button>
       </div>
     </div>
+    <form id="gridUrlForm" class="url-form hidden" style="margin:12px 0 0;padding:12px;background:var(--bg-elev);border:1px solid var(--border);border-radius:12px;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <input id="gridUrlInput" class="input" type="url" placeholder="https://.../book.m4b, playlist.m3u, or book.zip" required style="flex:1;min-width:220px;">
+        <button class="btn btn-sm btn-primary" type="submit">Load URL</button>
+        <button id="gridUrlCancelBtn" class="btn btn-sm btn-ghost" type="button">Cancel</button>
+      </div>
+      <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.78rem;color:var(--text-dim);cursor:pointer;">
+        <input id="gridSaveOfflineToggle" type="checkbox">
+        <span>Save to OPFS after adding</span>
+      </label>
+    </form>
     <div class="library-toolbar">
       <input id="gridSearch" class="input" type="search" placeholder="Search title or author…">
       <div class="filter-pills" id="gridFilters">
