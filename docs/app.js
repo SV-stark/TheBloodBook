@@ -147,6 +147,7 @@ const ui = {
   storageUsageMeter: $('storageUsageMeter'),
   clearAllCacheBtn: $('clearAllCacheBtn'),
   skipIntervalSelect: $('skipIntervalSelect'),
+  mediaKeysSelect: $('mediaKeysSelect'),
   accentSwatches: $('accentSwatches'),
   statHours: $('statHours'),
   statStreak: $('statStreak'),
@@ -216,6 +217,7 @@ const state = {
   searchMatchIdx: -1,
   skipBackSec: Number(localStorage.getItem('bb_skip_back') || 15),
   skipFwdSec: Number(localStorage.getItem('bb_skip_fwd') || 30),
+  mediaKeysMode: localStorage.getItem('bb_media_keys') || 'seek15',
   accent: localStorage.getItem('bb_accent') || 'crimson',
   preloadedTrack: null, // { bookId, trackIdx, url }
   preloadInFlight: false,
@@ -3991,6 +3993,20 @@ ui.skipIntervalSelect?.addEventListener('change', () => {
   }
 });
 
+if (ui.mediaKeysSelect) {
+  ui.mediaKeysSelect.value = state.mediaKeysMode;
+  ui.mediaKeysSelect.addEventListener('change', () => {
+    state.mediaKeysMode = ui.mediaKeysSelect.value;
+    localStorage.setItem('bb_media_keys', state.mediaKeysMode);
+    const label = state.mediaKeysMode === 'chapter'
+      ? 'Media keys set to change chapters.'
+      : state.mediaKeysMode === 'seekStep'
+        ? `Media keys set to skip −${state.skipBackSec}s / +${state.skipFwdSec}s.`
+        : 'Media keys set to seek ±15s.';
+    setToast(label);
+  });
+}
+
 ui.accentSwatches?.querySelectorAll('.accent-swatch').forEach((btn) => {
   btn.addEventListener('click', () => applyAccent(btn.dataset.accent));
 });
@@ -4576,16 +4592,28 @@ if ('mediaSession' in navigator) {
   navigator.mediaSession.setActionHandler('play', () => ui.audio.play());
   navigator.mediaSession.setActionHandler('pause', () => ui.audio.pause());
   navigator.mediaSession.setActionHandler('seekbackward', () => {
-    ui.audio.currentTime = Math.max(0, (ui.audio.currentTime || 0) - 15);
+    const sec = state.mediaKeysMode === 'seekStep' ? state.skipBackSec : 15;
+    ui.audio.currentTime = Math.max(0, (ui.audio.currentTime || 0) - sec);
   });
   navigator.mediaSession.setActionHandler('seekforward', () => {
-    ui.audio.currentTime = (ui.audio.currentTime || 0) + 15;
+    const sec = state.mediaKeysMode === 'seekStep' ? state.skipFwdSec : 15;
+    ui.audio.currentTime = (ui.audio.currentTime || 0) + sec;
   });
   navigator.mediaSession.setActionHandler('previoustrack', () => {
-    ui.audio.currentTime = Math.max(0, (ui.audio.currentTime || 0) - 15);
+    if (state.mediaKeysMode === 'chapter') {
+      ui.prevChBtn.click();
+    } else {
+      const sec = state.mediaKeysMode === 'seekStep' ? state.skipBackSec : 15;
+      ui.audio.currentTime = Math.max(0, (ui.audio.currentTime || 0) - sec);
+    }
   });
   navigator.mediaSession.setActionHandler('nexttrack', () => {
-    ui.audio.currentTime = (ui.audio.currentTime || 0) + 15;
+    if (state.mediaKeysMode === 'chapter') {
+      ui.nextChBtn.click();
+    } else {
+      const sec = state.mediaKeysMode === 'seekStep' ? state.skipFwdSec : 15;
+      ui.audio.currentTime = (ui.audio.currentTime || 0) + sec;
+    }
   });
 }
 
