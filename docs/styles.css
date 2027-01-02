@@ -977,6 +977,9 @@ input[type="range"].range::-moz-range-thumb {
   backdrop-filter: blur(12px);
   display: flex;
   flex-direction: column;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
   padding: 20px 28px 28px;
 }
 
@@ -1027,6 +1030,7 @@ input[type="range"].range::-moz-range-thumb {
 
 .library-grid {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
@@ -1834,11 +1838,21 @@ button, .pill-btn, .tab-btn, .chapter-item, .book-item, .grid-card {
     display: flex;
   }
   .library-overlay {
-    padding: 16px 16px calc(76px + env(safe-area-inset-bottom, 0px));
+    display: block;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
+    padding: calc(14px + env(safe-area-inset-top, 0px)) 16px calc(84px + env(safe-area-inset-bottom, 0px));
+  }
+  .library-toolbar .input {
+    max-width: none;
   }
   .library-grid {
+    flex: none;
+    overflow: visible;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
+    padding-bottom: 12px;
   }
   .mobile-toggles,
   #openGridBtn {
