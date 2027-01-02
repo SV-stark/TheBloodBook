@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bloodbook-v28';
+const CACHE_NAME = 'bloodbook-v29';
 const APP_SHELL = [
   './',
   './index.html',

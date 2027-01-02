@@ -4575,10 +4575,18 @@ window.addEventListener('keydown', (e) => {
 if ('mediaSession' in navigator) {
   navigator.mediaSession.setActionHandler('play', () => ui.audio.play());
   navigator.mediaSession.setActionHandler('pause', () => ui.audio.pause());
-  navigator.mediaSession.setActionHandler('seekbackward', () => ui.back15Btn.click());
-  navigator.mediaSession.setActionHandler('seekforward', () => ui.fwd30Btn.click());
-  navigator.mediaSession.setActionHandler('previoustrack', () => ui.prevChBtn.click());
-  navigator.mediaSession.setActionHandler('nexttrack', () => ui.nextChBtn.click());
+  navigator.mediaSession.setActionHandler('seekbackward', () => {
+    ui.audio.currentTime = Math.max(0, (ui.audio.currentTime || 0) - 15);
+  });
+  navigator.mediaSession.setActionHandler('seekforward', () => {
+    ui.audio.currentTime = (ui.audio.currentTime || 0) + 15;
+  });
+  navigator.mediaSession.setActionHandler('previoustrack', () => {
+    ui.audio.currentTime = Math.max(0, (ui.audio.currentTime || 0) - 15);
+  });
+  navigator.mediaSession.setActionHandler('nexttrack', () => {
+    ui.audio.currentTime = (ui.audio.currentTime || 0) + 15;
+  });
 }
 
 // PWA install & Service Worker with one-click Update Available banner
